@@ -1,0 +1,15 @@
+{
+  "name": "cnj-devs-trust-gates",
+  "owner": {
+    "name": "CNJ-Devs"
+  },
+  "description": "Self-balancing deterministic engineering gates for AI coding workflows.",
+  "plugins": [
+    {
+      "name": "trust-gates",
+      "description": "Deterministic review triggers, monotonic ratchets, fault-injection validation, reverse ablation pruning, and reversibility-tied rollback.",
+      "version": "0.1.0",
+      "source": "./"
+    }
+  ]
+}

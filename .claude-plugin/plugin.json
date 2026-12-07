@@ -1,0 +1,13 @@
+{
+  "name": "trust-gates",
+  "version": "0.1.0",
+  "description": "Self-balancing engineering gates for AI coding: deterministic review triggers, monotonic ratchets, fault-injection verification, latency-budget ablation pruning, and reversibility-tied rollback.",
+  "author": {
+    "name": "CNJ-Devs"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/CNJ-Devs/trust-gates",
+  "skills": [
+    "./skills/trust-gates"
+  ]
+}
