@@ -18,7 +18,7 @@ Inspect layout, tooling, and runtime surfaces read-only. Name **3-5 non-negotiab
 
 ## Step 3: Scaffold Repo-Owned Gate Scripts
 
-Generate two repo-native scripts (Node `.mjs`, Python `.py`, Bash, Go, or `Makefile verify` target) plus CI wiring if applicable, documenting project protected paths (merged cleanly on top of built-in defaults in [../references/gate-rules.md](../references/gate-rules.md) §2A) and thresholds in repo config or `AGENTS.md`:
+When Node (`>= 20`) is available, **ask the user** whether to adopt the optional starter pack in [../assets/node/](../assets/node/) (copying [gate-check.mjs](../assets/node/gate-check.mjs) and [run-gates.mjs](../assets/node/run-gates.mjs) into `scripts/`, plus [trust-gates.example.json](../assets/node/trust-gates.example.json) as `trust-gates.json` tailored to repo L0/L1 commands) or generate repo-native scripts (Python `.py`, Bash, Go, or `Makefile verify`), plus CI wiring if applicable; document project protected paths (merged cleanly on top of built-in defaults in [../references/gate-rules.md](../references/gate-rules.md) §2A) and thresholds in repo config or `AGENTS.md`:
 
 1. **`scripts/gate-check.*`**: Encode [../references/gate-rules.md](../references/gate-rules.md) §§1-4 directly (fail-closed pre-flight, monorepo `--relative`, `review_gate`, `gate_weakening` monotonic ratchet exiting `2` while approval is pending and `0` with `human_approved: true` on an explicitly human-approved standalone change, and `working_tree_hash`).
 2. **`scripts/verify.*`**: Chain minimal L0/L1 gates + `gate-check`, fail on 0-gate or skipped-test fake greens, track `duration_ms` vs `budget_ms`, and emit `trust-gates/receipt/v1`. Reserve `alwaysRequireReview` for high-risk shared infra, auth, or payment repos.
