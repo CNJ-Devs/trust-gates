@@ -1,0 +1,178 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  DEFAULT_CONFIG_PATH, evaluateRepoGate, isMainScript, isSymlink, loadRepoConfig, parseCommonCli, validateRepoAndBase,
+} from './gate-check.mjs';
+
+const SKIP_WORDS = '(?:skipped|skips|todo|xfailed|xpassed|ignored)';
+const SKIPPED_OUTPUT_PATTERNS = Object.freeze([
+  new RegExp(`(?:^|\\n)[ \\t]*(?:#|ℹ|\\*)[ \\t]*${SKIP_WORDS}[ \\t]+[1-9]\\d*\\b`, 'im'),
+  new RegExp(`^[ \\t]*(?:Tests?:?|Test Files?:?|test result:|=+)[ \\t][^\\n]*\\b[1-9]\\d*[ \\t]+${SKIP_WORDS}\\b`, 'im'),
+  new RegExp(`^[ \\t]*(?:\\d+[ \\t]+(?:passed|failed|failures?|errors?|runs?|assertions?|${SKIP_WORDS})[ \\t]*[,;|][ \\t]*)*` +
+    `[1-9]\\d*[ \\t]+${SKIP_WORDS}(?:[ \\t]*(?:[,;|(]|in[ \\t]+\\d|$))`, 'im'),
+  new RegExp(`\\b${SKIP_WORDS}[ \\t]*(?:=|:)[ \\t]*['"]?[1-9]\\d*['"]?`, 'i'),
+  /^[ \t]*(?:(?:not[ \t]+)?ok(?:[ \t]+\d+)?(?:[ \t]|$)|1\.\.0\b)[^\n]*#[ \t]*(?:SKIP|TODO)\b/im,
+  /\bTests run:[^\n]*\bSkipped:[ \t]*[1-9]\d*\b/i, /<skipped\b[^>]*>/i, /^---\s+SKIP:/m,
+]);
+
+function hasSkippedTestsOutput(stdout = '', stderr = '') {
+  const combined = `${stdout}\n${stderr}`.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  return SKIPPED_OUTPUT_PATTERNS.some(re => re.test(combined));
+}
+
+function findSymlinkInReceiptPath(absReceipt) {
+  let norm = absReceipt;
+  if (process.platform === 'darwin') {
+    for (const r of ['/tmp', '/var', '/etc']) {
+      if (norm === r || norm.startsWith(`${r}${path.sep}`)) {
+        try { norm = fs.realpathSync(r) + norm.slice(r.length); } catch {}
+        break;
+      }
+    }
+  }
+  if (isSymlink(absReceipt) || isSymlink(norm)) return absReceipt;
+  for (let cur = path.dirname(norm); cur && cur !== path.dirname(cur); cur = path.dirname(cur)) {
+    if (isSymlink(cur)) return cur;
+  }
+  return null;
+}
+
+function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false) {
+  const receipt = {
+    schema: 'trust-gates/receipt/v1', overall_status: 'failed', verified_at: new Date().toISOString(),
+    node_version: process.version, repo_dir: resolvedDir, over_budget_gates: [],
+    prune_recommended: false, gate_proposals: [], gates: [], ...fields,
+  };
+  receipt.prune_recommended = receipt.over_budget_gates.length > 0;
+  if (!receiptPath) return receipt;
+  let dirOk = false;
+  try { dirOk = fs.statSync(resolvedDir).isDirectory(); } catch {}
+  if (!dirOk && !path.isAbsolute(receiptPath)) return receipt;
+
+  const absReceipt = path.isAbsolute(receiptPath) ? path.resolve(receiptPath) : path.resolve(resolvedDir, receiptPath);
+  const guardSym = () => {
+    const hit = findSymlinkInReceiptPath(absReceipt);
+    if (!hit) return false;
+    const msg = `Refusing to write receipt through symbolic link: ${hit}`;
+    receipt.overall_status = 'failed';
+    receipt.error = receipt.error ? `${receipt.error}; ${msg}` : msg;
+    if (streamLogs) process.stderr.write(`[trust-gates] ${msg}\n`);
+    return true;
+  };
+  if (guardSym()) return receipt;
+  fs.mkdirSync(path.dirname(absReceipt), { recursive: true });
+  if (!guardSym()) fs.writeFileSync(absReceipt, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+  return receipt;
+}
+
+/** Runs Step 1 diff/ratchet pre-check, executes gates, detects fake greens, and emits trust-gates/receipt/v1. */
+export function runTrustGates({
+  repoDir = process.cwd(), baseRef = undefined, configPath = DEFAULT_CONFIG_PATH, mode = 'uncommitted',
+  rework = false, humanApproved = false, receiptPath, allowEmptyGates = false, streamLogsToStderr = true,
+} = {}) {
+  const emitErr = msg => streamLogsToStderr && process.stderr.write(`${msg}\n`);
+  const pre = evaluateRepoGate({ repoDir, baseRef, configPath, mode, rework, humanApproved });
+  const abort = (msg, extra) => {
+    emitErr(msg);
+    return finalizeReceipt(receiptPath, pre.repo_dir, {
+      mode, base_ref: null, working_tree_hash: null,
+      review_gate: pre.review_gate, gate_weakening: pre.gate_weakening, ...extra,
+    }, streamLogsToStderr);
+  };
+  if (pre.error) return abort(`[trust-gates] ${pre.error}`, { error: pre.error });
+  if ((pre.gate_weakening.detected || pre.review_gate.human_approval_required) && !humanApproved) {
+    const blocked_reason = `gate_${pre.gate_weakening.detected ? 'weakening' : 'change'} detected without explicit human authorization (--human-approved)`;
+    return abort(`[trust-gates] Blocked before executing gates: ${blocked_reason}`, {
+      base_ref: pre.base_ref, working_tree_hash: pre.working_tree_hash, blocked_reason,
+    });
+  }
+
+  const { resolvedDir, realRepoDir, repoPrefix } = validateRepoAndBase(repoDir, baseRef, { mode });
+  let [cfg, config_error] = [null, undefined];
+  try { cfg = loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix); }
+  catch (err) { config_error = err instanceof Error ? err.message : String(err); emitErr(`[trust-gates] Config error: ${config_error}`); }
+
+  const declared = cfg?.gates ?? [];
+  let failed = Boolean(config_error);
+  if (!failed && declared.length === 0 && !allowEmptyGates) {
+    failed = true;
+    config_error = cfg === null
+      ? `No ${configPath} found in ${resolvedDir}. Run bootstrap or pass --allow-empty-gates.`
+      : `No gates declared in ${configPath}. Add at least one gate command to avoid fake-green verification.`;
+    emitErr(`[trust-gates] ${config_error}`);
+  }
+
+  const [gates, overBudgetGates] = [[], []];
+  for (let i = 0; !failed && i < declared.length; i += 1) {
+    const gate = declared[i];
+    emitErr(`\n=== [trust-gates] Running ${gate.id}: ${gate.command} ===`);
+    const t0 = Date.now();
+    const proc = spawnSync(gate.command, {
+      cwd: realRepoDir, shell: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024,
+    });
+    const duration_ms = Date.now() - t0;
+    if (streamLogsToStderr) {
+      if (proc.stdout) process.stderr.write(proc.stdout);
+      if (proc.stderr) process.stderr.write(proc.stderr);
+      if (proc.error) emitErr(`[trust-gates] Gate "${gate.id}" spawn error: ${proc.error.message}`);
+      if (proc.signal) emitErr(`[trust-gates] Gate "${gate.id}" terminated by signal: ${proc.signal}`);
+    }
+
+    const rawOk = !proc.error && !proc.signal && proc.status === 0;
+    const skipped = rawOk && !gate.allowSkipped && hasSkippedTestsOutput(proc.stdout, proc.stderr);
+    const passed = rawOk && !skipped;
+    const withinBudget = gate.budgetMs === undefined || duration_ms <= gate.budgetMs;
+    if (!withinBudget) overBudgetGates.push(gate.id);
+
+    gates.push({
+      id: gate.id, status: passed ? 'passed' : 'failed', duration_ms, exit_code: proc.status,
+      ...(gate.budgetMs !== undefined ? { budget_ms: gate.budgetMs, within_budget: withinBudget } : {}),
+      ...(skipped ? { fake_green_reason: 'skipped_tests_detected' } : {}),
+      ...(proc.signal ? { signal: proc.signal } : {}), ...(proc.error ? { error: proc.error.message } : {}),
+    });
+    if (!passed) {
+      failed = true;
+      for (const rem of declared.slice(i + 1)) {
+        gates.push({ id: rem.id, status: 'skipped', duration_ms: 0, ...(rem.budgetMs !== undefined ? { budget_ms: rem.budgetMs } : {}) });
+      }
+    }
+  }
+
+  const post = evaluateRepoGate({ repoDir: resolvedDir, baseRef, configPath, mode, rework, humanApproved });
+  if (post.error || (!humanApproved && (post.gate_weakening.detected || post.review_gate.human_approval_required))) {
+    failed = true;
+  }
+  return finalizeReceipt(receiptPath, resolvedDir, {
+    overall_status: failed ? 'failed' : 'passed', mode,
+    base_ref: post.base_ref, working_tree_hash: post.working_tree_hash,
+    ...(post.error ? { error: post.error } : {}), ...(config_error ? { config_error } : {}),
+    over_budget_gates: overBudgetGates, review_gate: post.review_gate,
+    gate_weakening: post.gate_weakening, gates,
+  }, streamLogsToStderr);
+}
+
+const USAGE = `Usage: run-gates.mjs [options]
+  --repo <dir> --base <ref> --mode <uncommitted|branch> --branch --config <path>
+  --receipt <path> --rework --human-approved --allow-empty-gates --quiet -h|--help
+`;
+
+function main() {
+  const v = parseCommonCli(USAGE, {
+    receipt: { type: 'string' }, 'allow-empty-gates': { type: 'boolean', default: false },
+    quiet: { type: 'boolean', default: false },
+  });
+  if (!v) return;
+  const receipt = runTrustGates({
+    repoDir: v.repo, baseRef: v.base, configPath: v.config, mode: v.mode, receiptPath: v.receipt,
+    rework: v.rework, humanApproved: v['human-approved'],
+    allowEmptyGates: v['allow-empty-gates'], streamLogsToStderr: !v.quiet,
+  });
+  console.log(JSON.stringify(receipt, null, 2));
+  if (receipt.overall_status !== 'passed') {
+    process.exitCode = (receipt.gate_weakening.detected && !receipt.gate_weakening.human_approved && !receipt.error) ? 2 : 1;
+  }
+}
+
+if (isMainScript(import.meta.url)) main();
