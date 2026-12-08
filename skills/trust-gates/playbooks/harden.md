@@ -1,26 +1,20 @@
-# Playbook: `harden` — Turn Failures into Permanent Gates (With Proof)
+# Playbook: `harden` — Turn Failures into Proven Gates
 
-Goal: Never correct the same class of failure twice in prose. Encode every real regression or blind spot as an executable gate — and prove it catches the fault.
+Goal: Encode recurring failures as minimal, verified gates without creating bloated or spurious rules.
 
-## Step 1: Root-Cause & Gate-Gap Analysis
+## Step 1: Root-Cause & Layer Selection
 
-When a bug, production incident, or painful review catch happens:
-1. Ask **why existing L0/L1 gates let it slip through** (missing invariant? mock hiding real runtime behavior? missing legacy fixture? unpinned `:latest` dependency? skipped test exiting `0`?).
-2. Ask **which lowest layer catches it deterministically**:
-   - Prefer **L0 static/structural** (schema/config/lint/type invariant, `< 1s`) over slow runtime tests whenever possible.
-   - Use **L1 real-artifact E2E** only for wiring, protocol, migration, or cross-component behavior static checks cannot observe.
+1. Identify why L0/L1 missed the failure (missing invariant, mock hiding runtime behavior, unpinned `:latest`, skipped test exiting `0`).
+2. Choose the lowest deterministic layer: prefer **L0 static checks (`< 1s`)** over runtime tests; use **L1 real-artifact E2E** only when protocol, wiring, or state behavior demands it.
 
-## Step 2: Write the Smallest Additive Gate
+## Step 2: Fault-Fixture Admission & False-Positive Check
 
-Follow the Monotonic Ratchet discipline ([../references/gate-rules.md](../references/gate-rules.md)):
-- Keep additions tightly scoped to the violated invariant (avoid brittle implementation assertions or arbitrary `sleep`s).
-- Add newly discovered sensitive files/directories to the project's protected paths list.
-- Reserve prose warnings (`AGENTS.md` / `CLAUDE.md`) strictly for nuanced judgment no code check can express.
+- **Derive only from real fault fixtures**: Map every new gate to a concrete observed failure or bypass — never extrapolate rules from coincidental properties of existing code (spurious invariants).
+- **False-Positive Check**: Verify the rule will not block plausible legitimate future extensions.
+- **Keep additions tight**: Protect newly exposed sensitive files in protected paths; reserve prose (`AGENTS.md`/`CLAUDE.md`) for judgment code cannot check.
 
-## Step 3: Mandatory Red-Green Fault Injection (Catch Fake-Green Gates)
+## Step 3: Mandatory Red-Green Proof & Separate Gate Track
 
-An AI-written check that always passes is worse than no check. Before committing any new gate:
-1. **Red check**: Deliberately re-introduce the exact bug or violate the invariant temporarily (or test against the pre-fix state).
-2. Run the new gate and **observe the non-zero failure** with the expected error signal.
-3. **Green check**: Restore the fix, re-run all gates, and verify a passing receipt bound to the clean `working_tree_hash`.
-4. Keep pure gate hardening changes separate from unrelated feature work when possible.
+1. **Red**: Temporarily re-introduce the exact fault and verify the new check fails non-zero with the expected signal.
+2. **Local Green**: Restore the fix and confirm the new check passes locally.
+3. **Separate track, human authorization & formal receipt**: Additive regression tests in `tests/` may ship with their bugfix; gate upgrades (gate scripts, CI workflows, protected paths, gate configs) must land in a dedicated change, pass review on fault-catch rate, false-positive/latency cost, and justified complexity, and obtain **explicit human authorization** before running formal `verify` (`human_approved: true`) to emit the final `working_tree_hash` passing receipt.

@@ -2,58 +2,39 @@
 name: trust-gates
 description: >-
   Self-balancing engineering gates for AI coding workflows: scaffold minimal L0/L1/L2
-  verification and diff-gate scripts using the repo's native tools, prevent self-grading
+  verification and diff-gate scripts using repo-native tools, prevent self-grading
   bias via deterministic git diff triggers, block silent test/gate weakening via a
-  monotonic ratchet, prove new gates with red-green fault injection, prune slow bloat
-  via reverse fault ablation, and tie changes to Type A/B/C rollback readiness. Use when
+  monotonic ratchet, prove new gates with red-green fault injection, prune bloat via
+  fault-matrix ablation, and tie changes to Type A/B/C rollback readiness. Use when
   setting up repo gates, verifying diffs before commit/PR, hardening after a bug,
   trimming slow CI, or auditing risky infra/data migrations.
 ---
 
 # Trust Gates — Self-Balancing Engineering Verification
 
-Push judgment into deterministic checks, and keep your gates from rotting or bloating into slow CI theater.
-
-`trust-gates` guides `bootstrap` to scaffold repo-owned deterministic gate and ratchet scripts using each project's own tooling, and enforces receipt-backed verification, hardening, pruning, and rollback checks.
+Push judgment into deterministic checks, keep gates locked during implementation, and prevent CI bloat.
 
 ## Four Operating Principles
 
-1. **Invariants First (Protect Behavior, Not Implementation Trivia)**
-   Before writing code or gates, name the **1-3 invariants** that hurt most if broken:
-   - **Main Path**: core end-to-end flow against real built artifacts (not mocked assumptions).
-   - **Legacy / Backward Compatibility**: prior configs, schemas, state, and callers still pass.
-   - **Security & Contract Boundaries**: ports, auth, secrets, public APIs, external schemas.
-   - **Reversibility**: every change declares its Type A / B / C rollback strategy up front.
-
-2. **Deterministic Escalation + Monotonic Ratchet (Zero Self-Grading Bias)**
-   Never eyeball *"looks small, skip review."* Run the deterministic `git` checks in [references/gate-rules.md](references/gate-rules.md):
-   - **Objective triggers** (protected paths, new files, anti-bypass patterns, blast radius, or rework loops) decide whether independent L2 review is required.
-   - **Monotonic Ratchet**: AI agents may propose or tighten gates, never weaken them. Deleted/symlinked (`T`) tests or gate scripts, renamed (`R`) or modified (`M`) files with shrunk assertions, new `.skip`/`.only` flags, or weakened gate commands/thresholds set `gate_weakening = true` and **block for human-only approval**.
-   - **Role Separation**: Verify fresh built artifacts; conduct L2 review in a clean read-only pass (a fresh subagent/different model if available, or an explicit cold read-only pass inspecting only `git diff`, receipt, and contracts).
-
-3. **Bidirectional Anti-Bloat (Fault Injection + Latency Budgets + Reverse Ablation)**
-   - **Prove every new gate fails red**: Never trust a green check you never saw catch its target fault. Inject the fault once, confirm red, restore green.
-   - **Prune bloat scientifically**: Enforce latency budgets (`L0 < 5s`, `L1 < 60s`). Never remove a gate just because *green* code passes without it — evaluate slow or noisy gates against a **fault matrix** so humans can merge, shift left, or delete zero-value checks.
-
-4. **Reversibility-Tied Rollback (Cover the Remaining 5% Unknowns)**
-   - **Type A (Stateless / Code)**: Pin exact lockfiles and image tags (ban `:latest` / `@latest`); atomic commits.
-   - **Type B (Stateful / Schema / Config)**: Expand-and-Contract compatibility + pre-change snapshot.
-   - **Type C (Irreversible / High-Blast)**: Highest gate tier, dry-run, pre-flight backup/compensation, and explicit human approval.
+1. **Invariants & Pre-Implementation Alignment**: Before coding, name **1-3 key invariants** — **Main Path** (real built artifacts), **Backward Compatibility** (configs/schemas/callers), **Security & Contract Boundaries** (ports/auth/secrets/APIs), and **Reversibility** (Type A/B/C). While confirming acceptance criteria, pre-check whether the change or feature removal conflicts with existing gates or adds a redline; get human approval and lock any baseline update separately before coding.
+2. **Deterministic Escalation & Human-Only Authority**: Run the objective `git` rules in [references/gate-rules.md](references/gate-rules.md) rather than eyeballing risk, and run required L2 review in a clean read-only pass (fresh subagent/model or cold pass reading only diff, receipt, and contracts). Functional tests evolve with features, while gates stay low-frequency and locked during coding: every gate change requires explicit human authorization; AI only proposes (`GATE_PROPOSAL:`) or stops `blocked` on conflict, and `gate_weakening = true` hard-blocks for human approval.
+3. **Bidirectional Anti-Bloat**: Derive post-baseline `harden` gates only from real fault fixtures with red-green proof (initial `bootstrap` confirms core invariants with humans and proves them via temporary faults). Enforce latency budgets (`L0 <= 5s`, `L1 <= 60s`) and prune bloat via fault-matrix ablation (`prune`).
+4. **Reversibility-Tied Rollback**: Classify changes before merging (`Type A` stateless, `Type B` expand-and-contract stateful, `Type C` irreversible/high-blast/security-boundary); pin exact versions and test restore paths.
 
 ## Choose Your Mode
 
-Identify the user's goal and load **only** the matching playbook (plus [references/gate-rules.md](references/gate-rules.md) when evaluating diffs or ratchets):
+Load the matching playbook plus [references/gate-rules.md](references/gate-rules.md):
 
 | Mode | When to Use | Playbook |
 | :--- | :--- | :--- |
-| **`bootstrap`** | Setting up minimal L0/L1/L2 gates for a repo from scratch | [playbooks/bootstrap.md](playbooks/bootstrap.md) |
-| **`verify`** | Verifying uncommitted/branch changes before commit, merge, or PR | [playbooks/verify.md](playbooks/verify.md) |
-| **`harden`** | Turning a real bug, outage, or review catch into a permanent gate | [playbooks/harden.md](playbooks/harden.md) |
-| **`prune`** | Trimming slow CI bloat or quarantining flaky checks safely | [playbooks/prune.md](playbooks/prune.md) |
-| **`rollback`** | Evaluating infra upgrades, DB migrations, or high-blast releases | [playbooks/rollback.md](playbooks/rollback.md) |
+| **`bootstrap`** | Set up minimal repo-native L0/L1/L2 gates from scratch | [playbooks/bootstrap.md](playbooks/bootstrap.md) |
+| **`verify`** | Verify uncommitted/branch diffs before commit, merge, or PR | [playbooks/verify.md](playbooks/verify.md) |
+| **`harden`** | Turn an observed fault into a minimal, proven permanent gate | [playbooks/harden.md](playbooks/harden.md) |
+| **`prune`** | Trim CI/rule bloat, SSOT duplication, or flaky checks safely | [playbooks/prune.md](playbooks/prune.md) |
+| **`rollback`** | Audit infra upgrades, migrations, or security/port changes | [playbooks/rollback.md](playbooks/rollback.md) |
 
 ## Non-Negotiable Rules
 
-1. **No completion claim without a fresh tree-bound receipt**: run all configured gates after the *last* edit and bind the report to the current `working_tree_hash`.
-2. **Never fail open**: an invalid `--repo`, missing `--base` branch, or 0-gate run is a **failure**, never a pass.
-3. **Never bypass to turn green**: never use `.skip(`, `.only(`, `@ts-ignore`, `--no-verify`, relaxed assertions, or swapped gate commands to silence failures.
+1. **Fresh tree-bound receipt**: Run configured gates after the final edit and bind the report to `working_tree_hash`.
+2. **Fail closed**: Invalid `--repo` or explicit `--base` (omitted defaults to `HEAD`), or a 0-gate run without explicit diff-only override, fails.
+3. **Never bypass**: Never use `.skip(`, `.only(`, `@ts-ignore`, `--no-verify`, weakened assertions, or swapped commands to turn checks green.
