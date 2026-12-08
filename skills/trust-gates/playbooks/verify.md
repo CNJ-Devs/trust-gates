@@ -1,37 +1,23 @@
 # Playbook: `verify` — Receipt-Backed Change Verification
 
-Goal: Replace *"looks good, tests passed"* with deterministic git/gate verification, bound receipts, and unbiased independent review.
+Goal: Replace subjective sign-off with deterministic checks, tree-bound receipts, and falsifiable independent review. See [../references/gate-rules.md](../references/gate-rules.md) for canonical rules.
 
-Read [../references/gate-rules.md](../references/gate-rules.md) for exact pattern lists and edge-case rules.
+## Step 1: Pre-Flight, Rollback Risk, Diff Triggers & Ratchet (Before Executing Scripts)
 
-## Step 1: Pre-Flight & Run Repo Gates (Script-First, Timed + Bounded)
+1. Run [../references/gate-rules.md](../references/gate-rules.md) §§1–3 first (`--is-inside-work-tree` literal `true`, `<base>` = `HEAD` for uncommitted checks or `git merge-base <target> HEAD` comparing `<base>..HEAD` on a clean `HEAD` snapshot for branch/PR checks, monorepo `--relative`) and classify rollback risk ([rollback.md](rollback.md)) before running candidate scripts or deciding L2.
+2. Whenever `gate_weakening.detected` is `true` or a non-weakening `gate_change` is present, **STOP immediately** before executing candidate worktree scripts unless that exact standalone change already carries explicit human authorization (`human_approved: true`) — when already authorized, preserve `gate_weakening.detected` / `human_approval_required` for audit and continue to Step 2 so `gate-check` exits `0` for a passing receipt. Any **Type C** change also escalates to highest-tier L2 and requires human sign-off.
 
-1. Run Fail-Closed Pre-Flight (`git -C <repo> rev-parse --is-inside-work-tree`, monorepo `--relative` scope, valid `<base>` ref — see [../references/gate-rules.md](../references/gate-rules.md)).
-2. **Script-First Rule**: Check if the repo already has bootstrapped deterministic gate scripts (`scripts/verify*`, `scripts/gate-check*`, `Makefile verify`, `package.json` `verify`, etc.). When present, **execute those repo-owned deterministic scripts directly** instead of manually re-checking diffs by eye.
-3. Otherwise identify the repo's configured L0/L1 gate commands (`package.json`, `Makefile`, `.github/workflows/*`, `pyproject.toml`, `Cargo.toml`, etc.). If zero gates exist or ran without explicit diff-only authorization, report `overall_status: "failed"` immediately (anti-fake-green).
-4. Run each gate fresh after the final edit, recording `status`, `exit_code`, and `duration_ms` vs budget (`L0 <= 5s`, `L1 <= 60s`). Flag any `over_budget_gates`, and treat `# skipped` / `SKIP` / `xfailed` counts as fake green.
+## Step 2: Run Repo Gates (`L0 <= 5s`, `L1 <= 60s`) & Compute Hash
 
-## Step 2: Enforce Deterministic Diff & Monotonic Ratchet Checks
+1. When present, execute a **full verification entrypoint** (`scripts/verify*`, `Makefile verify`, `package.json` `verify`); otherwise run configured L0/L1 build/test commands **plus** standalone gate/smoke helpers (`scripts/gate*`, `scripts/check-*`, `scripts/smoke-test*`) — never let a diff-only helper (`scripts/gate-check*`) displace build/test commands, and never auto-run arbitrary `scripts/run-*` helpers or bare `Makefile` defaults. Refuse 0-gate runs without explicit diff-only override (`overall_status: "failed"`).
+2. Run gates fresh after the final edit, record `status`, `exit_code`, and `duration_ms` vs budget (`over_budget_gates`), treat skipped/`xfailed` checks as fake green, and compute `working_tree_hash` (§4).
 
-Use the repo's bootstrapped `gate-check` script if present; if unbootstrapped, run the exact `git` checks from [../references/gate-rules.md](../references/gate-rules.md) Sections 2–4 (`git diff --relative --name-status -M <base>`, `git diff --relative -U0 <base>`, `git diff --relative --numstat -z <base>`, and `git ls-files --others --exclude-standard -z`) and recommend running `bootstrap` to lock determinism into repo code:
-- Check all **Monotonic Ratchet** conditions (`D` deleted test/gate, `T` symlink replacement, `M`/`R` shrunk assertion counts or grown skip/only counts, gate config/command weakening).
-- Compute `working_tree_hash` (including untracked file contents).
+## Step 3: Independent L2 Review & Convergence (`review_gate.required = true`)
 
-**If `gate_weakening.detected` is `true`**:
-- **STOP immediately.** Do not approve, commit, or bundle gate relaxations inside feature/bugfix changes.
-- Report the exact `gate_weakening.violations` and require explicit human approval.
+Run a clean read-only review (fresh subagent/different model with only goal, diff, receipt, and contracts — or explicit cold read-only pass) checking main path, backward compatibility, Type A/B/C rollback readiness, and weakened assertions. Apply falsifiable convergence criteria:
+- **Objective Blocking Gate**: Trigger rework **only** when a finding both (a) violates an explicit contract/acceptance criterion or provides a concrete reproduction/failing test, **and** (b) sits within the system's realistic threat model. Style preferences and unsubstantiated hypotheses stay in report/backlog prose only.
+- **Scoped Re-Review**: Round 1 reviews the full diff and touched contracts (pre-existing defects in untouched files go to report/backlog unless this change exposes or worsens them). Round 2+ focuses on verifying prior Blocking fixes and checking regressions; reviewers may still report a newly spotted concrete, in-contract Blocking bug, but must not reopen speculative brainstorming.
 
-## Step 3: Enforce Deterministic Review Escalation (`review_gate`)
+## Step 4: Passive `GATE_PROPOSAL`s & Bound Receipt
 
-Check `review_gate.reasons` (`protected_paths:`, `new_files:`, `anti_bypass_pattern:`, `blast_radius:`, `execution_signal:`, `always_require_review:`, `gate_config_invalid:`, `gate_weakening:`).
-
-If `review_gate.required` is `true`, perform an **independent L2 read-only review**:
-- **Multi-agent / subagent setup**: Spawn a fresh-context **read-only** reviewer (preferably a different model or clean worker) given *only* the task goal, `git diff`, receipt, and contract docs — never the implementation chat history.
-- **Single-agent setup**: Switch explicitly into a **cold read-only audit pass** — do not edit files; read full `git status`, `git diff`, and contract docs; check main path + legacy compatibility + Type A/B/C rollback readiness; challenge whether any assertion was weakened or fitted to buggy behavior.
-
-## Step 4: Emit Bound Receipt & Passive `GATE_PROPOSAL`s
-
-During every L2 review (especially on `new_files:` or rework), answer:
-> *"Did this change expose a new surface, config, or failure mode that existing L0/L1 gates would miss next time?"*
-
-Output the complete `trust-gates/receipt/v1` summary (with `working_tree_hash` and `GATE_PROPOSAL: <additive check or protected path>` items) before claiming completion.
+On every L2 pass (especially `new_files:` or rework), ask whether the change exposed a new surface or failure mode L0/L1 would miss, and record blind spots strictly as passive `GATE_PROPOSAL:` items without editing gate code mid-feature. Ship only once acceptance criteria pass, locked gates are green, explicit human authorization covers any gate/weakening or Type C change, and 0 Blocking findings remain, emitting `trust-gates/receipt/v1`.

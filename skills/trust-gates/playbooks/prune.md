@@ -1,33 +1,23 @@
 # Playbook: `prune` — Reverse Gate Ablation & Anti-Bloat Hygiene
 
-Goal: Prevent the monotonic ratchet from turning your repo into a slow, flaky CI monster. Maximize bugs caught per second of wait time.
+Goal: Keep gates fast, minimal, and trustworthy; maximize faults caught per unit of wait time and code complexity.
 
-## When to Trigger `prune`
+## When to Trigger
 
-- Any gate exceeds its latency budget (`over_budget_gates` non-empty / `prune_recommended: true`).
-- A check exhibits **any flakiness** (false red without code change).
-- Combined local L0 + L1 runtime drifts past team tolerance (typically `> 60-90s`).
+Trigger when `over_budget_gates` / `prune_recommended` fires, any check flakes, local L0 + L1 exceeds tolerance (`> 60-90s`), or gate scripts/rules show structural bloat or duplicated rules drifting across files.
 
-## Step 1: Quarantine Flaky Gates Immediately
+## Step 1: Fix or Quarantine Flaky Gates
 
-One flaky gate trains humans and agents to ignore red builds. For any flaky check:
-1. Diagnose root cause (shared port, race condition, wall-clock sleep, external network call, stale cache).
-2. Fix determinism immediately or demote it out of the blocking loop — requires **explicit human sign-off** under the monotonic ratchet.
+Diagnose root causes immediately (shared ports, races, wall-clock `sleep`, external network calls, stale caches). Modifying a gate script to fix determinism requires explicit human authorization (`gate_change`); demoting a blocking check records `gate_weakening = true` independently of approval and also requires explicit human authorization ([../references/gate-rules.md](../references/gate-rules.md) §3.4).
 
-## Step 2: Reverse Gate Ablation (Never Ablate on Green Code!)
+## Step 2: Fault-Matrix Ablation & Structural Slimming
 
-**Critical rule**: Removing any gate on healthy green code still produces green — that proves nothing. You must ablate against a **Fault Matrix**:
+Never prune just because green code passes without a gate — test candidates against **5-10 representative fault fixtures** (past regressions, broken contracts/ports, `:latest` tags, synthetic bypasses) measuring `duration_ms`, `unique_faults_caught` (faults caught *only* by that gate, not other faster gates), and `false_positive_rate` (spurious failures across recent runs):
+- **`unique_faults_caught == 0` and slow**: Delete or demote (already caught faster elsewhere).
+- **`unique_faults_caught > 0` and slow**: Shift left into a fast L0 static/contract check.
+- **High `unique_faults_caught`, fast, zero flake**: Keep and protect.
+- **Structural bloat / duplication**: Consolidate repeated rules into one canonical source (SSOT) and ablate dead internal branches or speculative corner-case checks whose removal leaves every fault-matrix case returning its expected failure behavior.
 
-1. Assemble **5-10 representative faults**: past real bugs, core invariant violations (broken schema, exposed DB port, legacy config break, skipped assertion, unpinned `:latest`), and synthetic mutations.
-2. Record each gate's cost and marginal value:
-   - `duration_ms` (from verification receipts)
-   - `unique_faults_caught`: faults caught **only** by this gate (not already caught by a faster L0 or another L1 gate)
-   - `false_positive_rate`: spurious failures across recent runs
-3. Classify each candidate:
-   - **`unique_faults_caught == 0` and slow**: Candidate to **delete** or **demote** (redundant — already covered by faster gates).
-   - **`unique_faults_caught > 0` but slow**: Candidate to **shift left** (replace slow L1 runtime test with a fast L0 static/contract check).
-   - **High `unique_faults_caught`, fast, zero flake**: **Keep and protect**.
+## Step 3: Parity Proof & Human-Approved Commit
 
-## Step 3: Human-Approved Pruning
-
-Because deleting or demoting a gate intentionally lowers a threshold or removes a check, it triggers `gate_weakening = true`. Present the **Fault Matrix + Time-Saved Table** to the human owner for explicit approval, and land pruning in its own clean commit.
+Re-run the full Fault Matrix — asserting exact expected exit codes (e.g., `exit 2`) and `gate_weakening`/approval fields per fault fixture, a clean valid-change green fixture, and behavioral checks for doc/rule slimming — to confirm 0% regression. Present the **Fault Matrix + Time/Size-Saved Table** for explicit human authorization and land pruning in a standalone commit.
