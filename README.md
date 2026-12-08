@@ -46,8 +46,10 @@ skills/trust-gates/
 │   ├── harden.md
 │   ├── prune.md
 │   └── rollback.md
-└── references/
-    └── gate-rules.md
+├── references/
+│   └── gate-rules.md
+└── assets/
+    └── node/        # Optional starter scripts (when Node >= 20 is available)
 ```
 
 ## License

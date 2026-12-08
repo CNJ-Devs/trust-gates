@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "alwaysRequireReview": false,
+  "protectedPaths": [
+    "src/core/**",
+    "docs/*contract*.md"
+  ],
+  "antiBypassPatterns": [],
+  "blastRadius": {
+    "maxFiles": 5,
+    "maxChangedLines": 120
+  },
+  "gates": [
+    {
+      "id": "L0:lint-and-types",
+      "command": "npm run lint && npm run typecheck",
+      "budgetMs": 5000
+    },
+    {
+      "id": "L1:e2e-smoke",
+      "command": "npm test",
+      "budgetMs": 45000
+    }
+  ]
+}
