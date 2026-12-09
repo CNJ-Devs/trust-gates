@@ -4,11 +4,11 @@ Goal: Keep gates fast, minimal, and trustworthy; maximize faults caught per unit
 
 ## When to Trigger
 
-Trigger when `over_budget_gates` / `prune_recommended` fires, any check flakes, local L0 + L1 exceeds tolerance (`> 60-90s`), or gate scripts/rules show structural bloat or duplicated rules drifting across files.
+Trigger when `over_budget_gates` / `prune_recommended` fires, any check flakes, combined local L0 + L1 time exceeds 65s (`L0 <= 5s`, `L1 <= 60s`), or gate scripts/rules show structural bloat or duplicated rules drifting across files.
 
 ## Step 1: Fix or Quarantine Flaky Gates
 
-Diagnose root causes immediately (shared ports, races, wall-clock `sleep`, external network calls, stale caches). Modifying a gate script to fix determinism requires explicit human authorization (`gate_change`); demoting a blocking check records `gate_weakening = true` independently of approval and also requires explicit human authorization ([../references/gate-rules.md](../references/gate-rules.md) §3.4).
+Diagnose root causes immediately (shared ports, races, wall-clock `sleep`, external network calls, stale caches). Modifying a gate script to fix determinism requires explicit human authorization (`gate_change`). Demoting a blocking check also requires authorization and records `gate_weakening.detected = true` even after approval. See [gate rules §3, item 4](../references/gate-rules.md#3-monotonic-ratchet--gate-change-authorization).
 
 ## Step 2: Fault-Matrix Ablation & Structural Slimming
 

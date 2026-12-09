@@ -18,6 +18,7 @@ const SKIPPED_OUTPUT_PATTERNS = Object.freeze([
 ]);
 
 function hasSkippedTestsOutput(stdout = '', stderr = '') {
+  // Colorized reporters can insert ANSI escapes inside skip summaries.
   const combined = `${stdout}\n${stderr}`.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
   return SKIPPED_OUTPUT_PATTERNS.some(re => re.test(combined));
 }
@@ -25,6 +26,7 @@ function hasSkippedTestsOutput(stdout = '', stderr = '') {
 function findSymlinkInReceiptPath(absReceipt) {
   let norm = absReceipt;
   if (process.platform === 'darwin') {
+    // Resolve only macOS system aliases so later symlink components remain visible to the receipt guard.
     for (const r of ['/tmp', '/var', '/etc']) {
       if (norm === r || norm.startsWith(`${r}${path.sep}`)) {
         try { norm = fs.realpathSync(r) + norm.slice(r.length); } catch {}
@@ -67,7 +69,6 @@ function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false) {
   return receipt;
 }
 
-/** Runs Step 1 diff/ratchet pre-check, executes gates, detects fake greens, and emits trust-gates/receipt/v1. */
 export function runTrustGates({
   repoDir = process.cwd(), baseRef = undefined, configPath = DEFAULT_CONFIG_PATH, mode = 'uncommitted',
   rework = false, humanApproved = false, receiptPath, allowEmptyGates = false, streamLogsToStderr = true,
@@ -109,10 +110,12 @@ export function runTrustGates({
     const gate = declared[i];
     emitErr(`\n=== [trust-gates] Running ${gate.id}: ${gate.command} ===`);
     const t0 = Date.now();
+    // Configured gates can use shell pipelines and command chains.
     const proc = spawnSync(gate.command, {
       cwd: realRepoDir, shell: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024,
     });
     const duration_ms = Date.now() - t0;
+    // Forward both child streams to stderr to keep stdout a single JSON receipt.
     if (streamLogsToStderr) {
       if (proc.stdout) process.stderr.write(proc.stdout);
       if (proc.stderr) process.stderr.write(proc.stderr);
@@ -140,6 +143,7 @@ export function runTrustGates({
     }
   }
 
+  // A gate can modify its own checks while running. Verify the final tree before issuing the receipt.
   const post = evaluateRepoGate({ repoDir: resolvedDir, baseRef, configPath, mode, rework, humanApproved });
   if (post.error || (!humanApproved && (post.gate_weakening.detected || post.review_gate.human_approval_required))) {
     failed = true;

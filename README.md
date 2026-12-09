@@ -35,23 +35,6 @@ Ask your agent directly:
 - *"Our checks are getting slow — audit and prune redundant gates with trust-gates."*
 - *"Check rollback readiness for this migration."*
 
-## Structure
-
-```text
-skills/trust-gates/
-├── SKILL.md
-├── playbooks/
-│   ├── bootstrap.md
-│   ├── verify.md
-│   ├── harden.md
-│   ├── prune.md
-│   └── rollback.md
-├── references/
-│   └── gate-rules.md
-└── assets/
-    └── node/        # Optional starter scripts (when Node >= 20 is available)
-```
-
 ## License
 
 [MIT](LICENSE)

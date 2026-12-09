@@ -1,1 +1,2 @@
+# Exclude optional starter scripts from the skill repository’s language statistics.
 skills/trust-gates/assets/** linguist-vendored
