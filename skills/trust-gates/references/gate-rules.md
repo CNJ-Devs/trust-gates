@@ -13,12 +13,12 @@ Verify `<repo>` and `<base>`: `git -C <repo> rev-parse --is-inside-work-tree` mu
 ## 2. Review Escalation (`review_gate.required = true` if ANY fires)
 
 - **A. `protected_paths:`** — changed/untracked path matching the **union** of built-in defaults and repo `protectedPaths` (defaults stay active):
-  - *Tests & Gate Baselines*: `tests/**`, `test/**`, `__tests__/**`, `e2e/**`, `spec/**`, `specs/**`, `*.test.*`, `*.spec.*`, `scripts/verify*`, `scripts/check-*`, `scripts/smoke-test*`, `scripts/gate*`, `scripts/run-*`, `Makefile`, `.github/workflows/**`
+  - *Tests & Gate Baselines*: `tests/**`, `test/**`, `__tests__/**`, `e2e/**`, `spec/**`, `specs/**`, `*.test.*`, `*.spec.*`, `scripts/verify*`, `scripts/check-*`, `scripts/smoke-test*`, `scripts/gate*`, `scripts/run-*`, `skills/*/scripts/verify*`, `skills/*/scripts/check-*`, `skills/*/scripts/smoke-test*`, `skills/*/scripts/gate*`, `skills/*/scripts/run-*`, `Makefile`, `.github/workflows/**`
   - *Contracts, Skills & Deps*: `schemas/**`, `skills/*/SKILL.md`, `skills/*/playbooks/**`, `skills/*/references/**`, `AGENTS.md`, `CLAUDE.md`, `package.json`, `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `Cargo.lock`, `poetry.lock`, `go.sum`, repo gate config (`trust-gates.json` / project verify config)
   - *Infra, Auth & Data*: `Dockerfile*`, `compose*.yml`, `compose*.yaml`, `docker-compose*.yml`, `docker-compose*.yaml`, `Caddyfile*`, `caddy/**`, `*.tf`, `helm/**`, `k8s/**`, `infra/**`, `*.sql`, `migrations/**`, `*migration*`, `*backup*`, `*restore*`, `*auth*`
 - **B. `new_files:`**: tracked `A` or untracked regular files (`git -C <repo> -c core.quotepath=false ls-files --others --exclude-standard -z`).
-- **C. `anti_bypass_pattern:`**: added lines across `<base>..HEAD` (branch/PR) or across **both** `--cached <base>` and working `diff <base>` (uncommitted; `--cached` + unstaged `diff` on `unborn HEAD`) or untracked text matching `--no-verify`, `danger-full-access`, `.skip(`, `.todo(`, `.only(`, `fit(`, `fdescribe(`, `xit(`, `xtest(`, `xdescribe(`, `t.skip(`, `t.todo(`, `{ ... skip|todo|only: true }`, `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, `# type: ignore`, `# noqa`, `DROP DATABASE`, `DROP TABLE`, `TRUNCATE TABLE`, `:latest`, `@latest`.
-- **D. `blast_radius:`**: unique changed+untracked files `> 5`, added+deleted lines (`--numstat -z`) `> 120` on `<base>..HEAD` (branch/PR) or on **either** staged (`--cached`) or working-tree diff independently (never sum both snapshots), or any `D`/`R` file (or repo thresholds).
+- **C. `anti_bypass_pattern:`**: added lines across `<base>..HEAD` (branch/PR) or across **both** `--cached <base>` and working `diff <base>` (uncommitted; `--cached` + unstaged `diff` on `unborn HEAD`) or untracked text matching `--no-verify`, `danger-full-access`, `.skip(`, `.todo(`, `.only(`, `fit(`, `fdescribe(`, `xit(`, `xtest(`, `xdescribe(`, `t.skip(`, `t.todo(`, `{ ... skip|todo|only: true | "..." }`, `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, `# type: ignore`, `# noqa`, `DROP DATABASE`, `DROP TABLE`, `TRUNCATE TABLE`, `:latest`, `@latest`.
+- **D. `blast_radius:`**: more than 5 unique changed or untracked paths, more than 120 changed lines, or any deletion or rename. Repo configuration can override the numeric thresholds. Count added and deleted lines from `--numstat -z`. Use the commit diff in branch mode. In uncommitted mode, take the larger of the staged and working-tree totals, then add each scanned untracked file’s line count once. Scan only non-empty regular files up to 32 MiB, excluding symlinks and files containing NUL bytes. Decode each file as UTF-8, split on `\r?\n`, and count every segment, including the empty segment after a trailing newline.
 - **E. `execution_signal:`**: rework/retry loops, timeout, `ENOBUFS`/diff overflow, unresolved blockers.
 - **F. `policy_and_ratchet:`**: `always_require_review:` (`alwaysRequireReview: true`), `gate_config_invalid:`, `gate_weakening:` (§3), `gate_change:` (any addition or non-weakening edit to gate scripts, CI, `protectedPaths`, or gate config), or `type_c_change:` (Type C irreversible/high-blast/security-boundary).
 
@@ -34,19 +34,15 @@ On `gate_weakening.detected = true` (including test-only weakening), exit `2` an
 
 ## 4. Tree-Bound Receipt (`working_tree_hash`, `trust-gates/receipt/v1`)
 
-Compute after the final edit (in branch/PR mode, run on the clean `HEAD` snapshot; aborts non-zero with no digest if explicit `BASE` is invalid or any command/read fails):
-```sh
-( set -eu; cd <repo>; TMP=$(mktemp) || exit 1; UNT=$(mktemp) || { rm -f "$TMP"; exit 1; }; SYM=$(mktemp) || { rm -f "$TMP" "$UNT"; exit 1; }; trap 'rm -f "$TMP" "$UNT" "$SYM"' EXIT
-  if [ -n "${BASE+x}" ]; then REF=$(git rev-parse --verify --quiet "${BASE}^{commit}" 2>/dev/null) || { echo "Invalid base: $BASE" >&2; exit 1; }
-    { printf '%s\n' "$REF" && git status --porcelain . && git diff --relative --cached "$REF" && git diff --relative "$REF"; } >"$TMP" || exit 1
-  elif REF=$(git rev-parse --verify --quiet "HEAD^{commit}" 2>/dev/null); then
-    { printf '%s\n' "$REF" && git status --porcelain . && git diff --relative --cached "$REF" && git diff --relative "$REF"; } >"$TMP" || exit 1
-  elif REV=$(git rev-list -n 1 --all 2>/dev/null) && [ -z "$REV" ]; then
-    { echo "UNBORN_HEAD" && git status --porcelain . && git diff --relative --cached && git diff --relative; } >"$TMP" || exit 1
-  else echo "Invalid HEAD" >&2; exit 1; fi
-  git ls-files --others --exclude-standard -z >"$UNT" || exit 1
-  xargs -0 sh -c 'tmp=$1 sym=$2; shift 2; for f in "$@"; do if [ -L "./$f" ]; then m=L; readlink -n "./$f" >"$sym" || exit 1; h=$(shasum -a 256 <"$sym") || exit 1; else m=$([ -x "./$f" ] && echo X || echo F); h=$(shasum -a 256 -- "./$f") || exit 1; fi; printf "FILE %s %s %s\n" "$m" "${h%% *}" "$f" >>"$tmp" || exit 1; done' _ "$TMP" "$SYM" <"$UNT" || exit 1
-  git submodule --quiet foreach --recursive 'printf "SUB %s\n" "$displaypath" && git status --porcelain . && git diff --cached && git diff' >>"$TMP" || exit 1
-  h=$(shasum -a 256 <"$TMP") || exit 1; printf '%.16s\n' "${h%% *}" )
-```
+After the final edit, validate the repo and base as in §1. Hash the following byte stream with SHA-256 and return the first 16 lowercase hexadecimal characters. In the framing below, `\0` is one NUL byte and `\n` is one LF byte. Preserve raw command output, including trailing delimiters. Run the status, diff and file-list commands from `<repo>` with `core.quotepath=false`. A validation, Git or input read failure yields no digest.
+
+**Branch/PR mode** requires a clean HEAD, including submodules. Hash `BRANCH\0<base-commit>\0<head-commit>\0` followed by the bytes of `git diff --relative <base-commit>..HEAD`. Both IDs are resolved commit hashes. The stream ends after the diff.
+
+**Uncommitted mode** uses the following order.
+
+1. Append the resolved base commit ID (or `UNBORN_HEAD` for the unborn case in §1), then `\0`.
+2. Append `git status --porcelain -z -uall -- .`, then `\0`. Append `git diff --relative --cached <base-commit>`, then `\0`, then `git diff --relative <base-commit>`. Omit the commit argument in both diffs for an unborn HEAD.
+3. Read paths from `git ls-files --others --exclude-standard -z` and sort by raw path bytes. For each, append `\0UNTRACKED\0<path>\0<mode>\0` followed by the raw payload. Use `L` and the raw link target returned by `readlink` for symlinks. For regular files use `X` when the process has execute access or `F` otherwise, followed by the file contents. Reject other entry types.
+4. Append `\0SUBMODULES\0` even when no submodules are initialized. In Git’s quiet recursive `submodule foreach` order, append `SUB <displaypath>\n` and the consecutive raw outputs of `git status --porcelain -uall .`, `git diff --cached`, and `git diff` from each submodule, using its Git settings.
+
 Receipt fields: `overall_status` (`"passed"`/`"failed"`), `working_tree_hash`, `gates` (`status`, `duration_ms`, `budget_ms`, `within_budget`), `over_budget_gates`/`prune_recommended`, `review_gate` (`required`, `human_approval_required`, `human_approved`, `reasons`), `gate_weakening` (`detected`, `human_approval_required`, `human_approved`, `violations`), and passive `gate_proposals` (`GATE_PROPOSAL: ...`).

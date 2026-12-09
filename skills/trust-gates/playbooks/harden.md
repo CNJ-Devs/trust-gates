@@ -5,7 +5,7 @@ Goal: Encode recurring failures as minimal, verified gates without creating bloa
 ## Step 1: Root-Cause & Layer Selection
 
 1. Identify why L0/L1 missed the failure (missing invariant, mock hiding runtime behavior, unpinned `:latest`, skipped test exiting `0`).
-2. Choose the lowest deterministic layer: prefer **L0 static checks (`< 1s`)** over runtime tests; use **L1 real-artifact E2E** only when protocol, wiring, or state behavior demands it.
+2. Prefer **L0 static checks** (`< 1s` per check, `<= 5s` total for L0). Use **L1 real-artifact E2E** when protocol, wiring, or state behavior requires it.
 
 ## Step 2: Fault-Fixture Admission & False-Positive Check
 

@@ -18,10 +18,10 @@ Inspect layout, tooling, and runtime surfaces read-only. Name **3-5 non-negotiab
 
 ## Step 3: Scaffold Repo-Owned Gate Scripts
 
-When Node (`>= 20`) is available, **ask the user** whether to adopt the optional starter pack in [../assets/node/](../assets/node/) (copying [gate-check.mjs](../assets/node/gate-check.mjs) and [run-gates.mjs](../assets/node/run-gates.mjs) into `scripts/`, plus [trust-gates.example.json](../assets/node/trust-gates.example.json) as `trust-gates.json` tailored to repo L0/L1 commands) or generate repo-native scripts (Python `.py`, Bash, Go, or `Makefile verify`), plus CI wiring if applicable; document project protected paths (merged cleanly on top of built-in defaults in [../references/gate-rules.md](../references/gate-rules.md) §2A) and thresholds in repo config or `AGENTS.md`:
+Ask the owner whether to use the [Node starter pack](../assets/node/) (Node >= 20) or the repo’s native tooling. For Node, copy both scripts into `scripts/` and tailor `trust-gates.example.json` as `trust-gates.json`. Wire verification into CI where applicable.
 
-1. **`scripts/gate-check.*`**: Encode [../references/gate-rules.md](../references/gate-rules.md) §§1-4 directly (fail-closed pre-flight, monorepo `--relative`, `review_gate`, `gate_weakening` monotonic ratchet exiting `2` while approval is pending and `0` with `human_approved: true` on an explicitly human-approved standalone change, and `working_tree_hash`).
-2. **`scripts/verify.*`**: Chain minimal L0/L1 gates + `gate-check`, fail on 0-gate or skipped-test fake greens, track `duration_ms` vs `budget_ms`, and emit `trust-gates/receipt/v1`. Reserve `alwaysRequireReview` for high-risk shared infra, auth, or payment repos.
+1. Implement the diff check and tree hash in `scripts/gate-check.*` using the [gate rules](../references/gate-rules.md). Document project-specific thresholds and additions to the built-in protected paths in repo config or `AGENTS.md`. Stop on invalid inputs or unauthorized gate changes. Unapproved weakening must exit `2`.
+2. In `scripts/verify.*`, run the diff check before the repo’s L0/L1 gates. Fail on an empty run without an explicit diff-only override or on unexpected skipped tests. Emit a `trust-gates/receipt/v1` receipt with the tree hash, gate durations, and budgets. Reserve `alwaysRequireReview` for high-risk shared infra, auth, or payment repos.
 
 ## Step 4: Red-Green Proof
 

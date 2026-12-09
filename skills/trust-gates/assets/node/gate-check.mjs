@@ -13,6 +13,8 @@ export const DEFAULT_BLAST_RADIUS = Object.freeze({ maxFiles: 5, maxChangedLines
 export const DEFAULT_PROTECTED_PATTERNS = Object.freeze([
   'tests/**', 'test/**', '__tests__/**', 'e2e/**', 'spec/**', 'specs/**', '*.test.*', '*.spec.*',
   'scripts/verify*', 'scripts/check-*', 'scripts/smoke-test*', 'scripts/gate*', 'scripts/run-*',
+  'skills/*/scripts/verify*', 'skills/*/scripts/check-*', 'skills/*/scripts/smoke-test*',
+  'skills/*/scripts/gate*', 'skills/*/scripts/run-*',
   'Makefile', '.github/workflows/**', 'schemas/**', 'skills/*/SKILL.md', 'skills/*/playbooks/**',
   'skills/*/references/**', 'trust-gates.json', 'AGENTS.md', 'CLAUDE.md', 'package.json',
   'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'Cargo.lock', 'poetry.lock', 'go.sum',
@@ -40,7 +42,7 @@ const ASSERT_RE = new RegExp(
   'g'
 );
 const SKIP_SOURCE_RE = new RegExp(
-  '(?:\\.(?:skip|todo|only)\\s*\\(|\\b(?:xit|xtest|xdescribe|fit|fdescribe)\\s*\\(' +
+  '(?:\\bt\\.(?:skip|todo)\\s*\\(|\\.(?:skip|todo|only)\\s*\\(|\\b(?:xit|xtest|xdescribe|fit|fdescribe)\\s*\\(' +
     '|\\{[^}\\r\\n]*\\b(?:skip|todo|only)\\s*:\\s*(?:true\\b|[\'"]))',
   'g'
 );
@@ -56,8 +58,10 @@ const normalizeRelPath = (p) => {
 
 function globToRegExp(pat) {
   const norm = normalizeRelPath(pat);
+  // NUL placeholders protect globstars while single-star wildcards are expanded.
   const rx = norm.replace(/[\\^$.|+()[\]{}]/g, '\\$&').replace(/\*\*\//g, '\0D').replace(/\*\*/g, '\0A')
     .replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\0D/g, '(?:.*/)?').replace(/\0A/g, '.*');
+  // Match case variants consistently across filesystems.
   return new RegExp(`${norm.includes('/') ? '^' : '^(?:.*/)?'}${rx}$`, 'i');
 }
 
@@ -107,19 +111,16 @@ function resolveCommit(repoDir, ref) {
   return execGit(repoDir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])?.trim() || null;
 }
 
-/** Returns true when absPath exists and is a symbolic link. */
 export function isSymlink(absPath) {
   try { return fs.lstatSync(absPath).isSymbolicLink(); } catch { return false; }
 }
 
-/** Returns true when the current module URL matches argv[1]. */
 export function isMainScript(metaUrl) {
   if (!process.argv[1]) return false;
   try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(metaUrl)); }
   catch { return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(metaUrl)); }
 }
 
-/** Shared CLI parser and runner for trust-gates Node scripts. */
 export function parseCommonCli(usage, extraOptions = {}) {
   try {
     const { values } = parseArgs({
@@ -140,6 +141,7 @@ export function parseCommonCli(usage, extraOptions = {}) {
   }
 }
 
+// Track quotes and flow delimiters across lines so CI triggers and jobs can be checked without a YAML dependency.
 function scanYamlSyntaxLine(line, st) {
   let [esc, stripped, justClosed] = [false, '', false];
   for (let i = 0; i < line.length; i += 1) {
@@ -222,7 +224,6 @@ function inspectCiWorkflowYaml(yamlText) {
   return { triggers, jobs, steps: countMatches(yamlText, CI_STEP_RE), yamlError: st.yamlError };
 }
 
-/** Validates that repoDir is a Git work-tree and baseRef/mode preconditions hold (fail closed). */
 export function validateRepoAndBase(repoDir = process.cwd(), baseRef = undefined, { mode = 'uncommitted' } = {}) {
   const resolvedDir = path.resolve(repoDir);
   const fail = (error, extra = {}) => ({ ok: false, resolvedDir, error, ...extra });
@@ -231,6 +232,7 @@ export function validateRepoAndBase(repoDir = process.cwd(), baseRef = undefined
     if (!fs.statSync(resolvedDir).isDirectory()) return fail(`Repository path is not a directory: ${resolvedDir}`);
   } catch { return fail(`Repository directory does not exist: ${resolvedDir}`); }
 
+  // Resolve macOS aliases such as /tmp before comparing paths with Git’s physical worktree root.
   const realRepoDir = fs.realpathSync(resolvedDir);
   if (execGit(realRepoDir, ['rev-parse', '--is-inside-work-tree'])?.trim() !== 'true') {
     return fail(`Not a Git work-tree: ${resolvedDir}`, { realRepoDir });
@@ -256,6 +258,7 @@ export function validateRepoAndBase(repoDir = process.cwd(), baseRef = undefined
     headCommit = resolveCommit(realRepoDir, 'HEAD');
     if (headCommit) [ref, baseCommit] = ['HEAD', headCommit];
     else {
+      // Only a successful, empty history query permits an unresolved HEAD to serve as an unborn baseline.
       const rev = execGit(realRepoDir, ['rev-list', '-n', '1', '--all']);
       if (rev === null || rev.trim() !== '') return fail('Invalid HEAD', { realRepoDir });
     }
@@ -307,9 +310,9 @@ function resolveConfigLocation(repoDir, configPath = DEFAULT_CONFIG_PATH) {
   return { absConfig, repoRelConfig, displayPath: repoRelConfig ?? raw };
 }
 
-/** Loads and validates `<repoDir>/<configPath>` if present on disk or at a git ref. */
 export function loadRepoConfig(repoDir, configPath = DEFAULT_CONFIG_PATH, gitRef = null, repoPrefix = '') {
   const { absConfig, repoRelConfig, displayPath } = resolveConfigLocation(repoDir, configPath);
+  // A config symlink could redirect gate commands outside the reviewed snapshot.
   if (gitRef && repoRelConfig) {
     reqCfg(!isGitTreeSymlink(repoDir, gitRef, repoRelConfig), `${displayPath} must not be a symbolic link`);
     const raw = showGitFile(repoDir, repoPrefix, gitRef, repoRelConfig);
@@ -319,7 +322,6 @@ export function loadRepoConfig(repoDir, configPath = DEFAULT_CONFIG_PATH, gitRef
   return fs.existsSync(absConfig) ? assertValidConfig(JSON.parse(fs.readFileSync(absConfig, 'utf8'))) : null;
 }
 
-/** Returns true when a relative path matches built-in or configured protected boundaries. */
 export function isProtectedPath(filePath, extraPatterns = []) {
   const norm = normalizeRelPath(filePath);
   return Boolean(norm) && (isTestFilePath(norm) || isCriticalGateFile(norm)
@@ -357,6 +359,7 @@ function readTargetFile(repoDir, prefix, mode, rel) {
     return { symlink: false, exists: content !== null, content };
   }
   const abs = path.join(repoDir, rel);
+  // Following a replacement link could count assertions in a file outside the worktree.
   if (isSymlink(abs)) return { symlink: true, exists: true, content: null };
   return fs.existsSync(abs) ? { symlink: false, exists: true, content: fs.readFileSync(abs, 'utf8') }
     : { symlink: false, exists: false, content: null };
@@ -478,7 +481,6 @@ function evaluateRatchetInternal(validation, configPath, humanApproved, cachedCf
   return { detected, human_approval_required: detected, human_approved: detected ? Boolean(humanApproved) : false, violations };
 }
 
-/** Monotonic ratchet: detects deletions or weakenings of config, gate scripts, CI workflows, or tests vs baseRef. */
 export function evaluateMonotonicRatchet(
   repoDir, baseRef = undefined, configPath = DEFAULT_CONFIG_PATH, { mode = 'uncommitted', humanApproved = false } = {}
 ) {
@@ -516,6 +518,7 @@ function computeHashInternal(validation) {
   for (const relBuf of listUntrackedBuffers(realRepoDir)) {
     const abs = Buffer.concat([rootPrefix, relBuf]);
     const st = fs.lstatSync(abs);
+    // NUL terminates each path. L/X/F tags bind link targets and execute access to the digest.
     hash.update('\0UNTRACKED\0').update(relBuf).update('\0');
     if (st.isSymbolicLink()) hash.update('L\0').update(fs.readlinkSync(abs, { encoding: 'buffer' }));
     else if (st.isFile()) {
@@ -539,7 +542,7 @@ function computeHashInternal(validation) {
   return hash.update('\0SUBMODULES\0').update(subRaw).digest('hex').slice(0, 16);
 }
 
-/** Computes a fail-closed working-tree digest matching gate-rules.md §4 semantics. */
+// The receipt identifies the verified snapshot by the first 16 hex digits of its SHA-256 digest.
 export function computeWorkingTreeHash(repoDir, baseRef = undefined, { mode = 'uncommitted' } = {}) {
   const validation = validateRepoAndBase(repoDir, baseRef, { mode });
   if (!validation.ok) throw new Error(validation.error);
@@ -554,6 +557,7 @@ function collectDiffStats(repoDir, diffArgsList, untrackedItems) {
     if (!seen.has(key)) { seen.add(key); addedEntries.push({ source, line }); }
   };
 
+  // The staged and working snapshots can contain the same edits. Summing them would inflate the blast radius.
   let maxSnapshotLines = 0;
   for (const args of diffArgsList) {
     let file = 'git-diff';
@@ -598,7 +602,6 @@ const makeReport = (repoDir, mode, overrides = {}) => ({
   ...overrides,
 });
 
-/** Deterministically evaluates review escalation triggers, anti-bypass patterns, and monotonic ratchet. */
 export function evaluateRepoGate({
   repoDir = process.cwd(), baseRef = undefined, configPath = DEFAULT_CONFIG_PATH,
   mode = 'uncommitted', rework = false, humanApproved = false,
