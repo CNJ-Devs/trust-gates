@@ -21,7 +21,7 @@ Inspect layout, tooling, and runtime surfaces read-only. Name **3-5 non-negotiab
 Ask the owner whether to use the [Node starter pack](../assets/node/) (Node >= 20) or the repo’s native tooling. For Node, copy both scripts into `scripts/` and tailor `trust-gates.example.json` as `trust-gates.json`. Wire verification into CI where applicable.
 
 1. Implement the diff check and tree hash in `scripts/gate-check.*` using the [gate rules](../references/gate-rules.md). Document project-specific thresholds and additions to the built-in protected paths in repo config or `AGENTS.md`. Stop on invalid inputs or unauthorized gate changes. Unapproved weakening must exit `2`.
-2. In `scripts/verify.*`, run the diff check before the repo’s L0/L1 gates. Fail on an empty run without an explicit diff-only override or on unexpected skipped tests. Emit a `trust-gates/receipt/v1` receipt with the tree hash, gate durations, and budgets. Reserve `alwaysRequireReview` for high-risk shared infra, auth, or payment repos.
+2. In `scripts/verify.*`, run the diff check before the repo’s L0/L1 gates. Fail on an empty run without an explicit diff-only override or on unexpected skipped tests. Emit a `trust-gates/receipt/v1` receipt with the tree hash, gate durations, and budgets. Keep `"receiptPath": null` for stdout-only, or point it to a gitignored path (e.g., `.trust-gates/receipt.json`) after adding that path to `.gitignore` (see [gate rules §4](../references/gate-rules.md#4-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv1)). Reserve `alwaysRequireReview` for high-risk shared infra, auth, or payment repos.
 
 ## Step 4: Red-Green Proof
 
