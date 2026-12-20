@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "receiptPath": null,
   "alwaysRequireReview": false,
   "protectedPaths": [
     "src/core/**",

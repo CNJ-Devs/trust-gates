@@ -2,13 +2,16 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 export const DEFAULT_CONFIG_PATH = 'trust-gates.json';
+export const RECEIPT_ENV_VAR = 'TRUST_GATES_RECEIPT_PATH';
 export const VALID_MODES = new Set(['uncommitted', 'branch']);
 export const DEFAULT_BLAST_RADIUS = Object.freeze({ maxFiles: 5, maxChangedLines: 120 });
+const OVERRIDE_ALLOWED_KEYS = new Set(['version', 'receiptPath']);
 
 export const DEFAULT_PROTECTED_PATTERNS = Object.freeze([
   'tests/**', 'test/**', '__tests__/**', 'e2e/**', 'spec/**', 'specs/**', '*.test.*', '*.spec.*',
@@ -271,9 +274,126 @@ const isOptBool = v => v === undefined || typeof v === 'boolean';
 const isOptPosInt = v => v === undefined || (Number.isInteger(v) && v >= 1);
 const reqCfg = (cond, msg) => { if (!cond) throw new Error(msg); };
 
+export function validateReceiptPathValue(val, label) {
+  if (val === undefined || val === null) return;
+  if (typeof val !== 'string') throw new Error(`${label} must be a non-empty file path string or null`);
+  const trimmed = val.trim();
+  if (
+    !trimmed || trimmed.includes('\0') || trimmed === '~'
+    || /(?:^|[\\/])\.{1,2}$/.test(trimmed) || /[\\/]$/.test(trimmed)
+  ) {
+    throw new Error(`${label} must be a non-empty file path string or null`);
+  }
+}
+
+export function deriveLocalConfigPath(configPath = DEFAULT_CONFIG_PATH) {
+  const raw = String(configPath ?? '').trim() || DEFAULT_CONFIG_PATH;
+  return /\.json$/i.test(raw) ? raw.replace(/\.json$/i, '.local.json') : `${raw}.local`;
+}
+
+export function getDefaultGlobalConfigPath(env = process.env) {
+  const xdg = typeof env?.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim()
+    ? env.XDG_CONFIG_HOME.trim()
+    : path.join(os.homedir(), '.config');
+  return path.join(xdg, 'trust-gates', 'config.json');
+}
+
+export function expandHomePath(p) {
+  if (p.startsWith('~/') || (process.platform === 'win32' && p.startsWith('~\\'))) {
+    return path.join(os.homedir(), p.slice(2));
+  }
+  return p;
+}
+
+function loadOverrideConfig(absPath, displayPath) {
+  reqCfg(!isSymlink(absPath), `${displayPath} must not be a symbolic link`);
+  if (!fs.existsSync(absPath)) return null;
+  let parsed;
+  try { parsed = JSON.parse(fs.readFileSync(absPath, 'utf8')); }
+  catch (err) { throw new Error(`${displayPath}: ${err instanceof Error ? err.message : String(err)}`); }
+  reqCfg(isObj(parsed), `${displayPath} must be a JSON object`);
+  const disallowed = Object.keys(parsed).filter(k => !OVERRIDE_ALLOWED_KEYS.has(k));
+  reqCfg(disallowed.length === 0,
+    `${displayPath} contains disallowed override key(s): ${disallowed.join(', ')} (only version and receiptPath are permitted)`);
+  reqCfg(parsed.version === undefined || parsed.version === 1, `${displayPath}: version must be 1`);
+  validateReceiptPathValue(parsed.receiptPath, `${displayPath}: receiptPath`);
+  return parsed;
+}
+
+export function resolveReceiptSetting({
+  repoDir = process.cwd(), configPath = DEFAULT_CONFIG_PATH, projectCfg = null,
+  cliReceiptPath = undefined, globalConfigPath = undefined, env = process.env,
+} = {}) {
+  const gPath = globalConfigPath !== undefined ? path.resolve(globalConfigPath) : getDefaultGlobalConfigPath(env);
+  const globalCfg = loadOverrideConfig(gPath, gPath);
+  const localLoc = resolveConfigLocation(repoDir, deriveLocalConfigPath(configPath));
+  const localCfg = loadOverrideConfig(localLoc.absConfig, localLoc.displayPath);
+
+  // RFC 7396 cascade: omitted key inherits, explicit null clears, empty/invalid fails closed.
+  let [effective, source] = [null, 'default'];
+  if (globalCfg && Object.hasOwn(globalCfg, 'receiptPath')) [effective, source] = [globalCfg.receiptPath, 'global'];
+  if (projectCfg && Object.hasOwn(projectCfg, 'receiptPath')) [effective, source] = [projectCfg.receiptPath, 'project'];
+  if (localCfg && Object.hasOwn(localCfg, 'receiptPath')) [effective, source] = [localCfg.receiptPath, 'local'];
+  if (env && Object.hasOwn(env, RECEIPT_ENV_VAR) && env[RECEIPT_ENV_VAR] !== undefined) {
+    const envVal = env[RECEIPT_ENV_VAR];
+    reqCfg(typeof envVal === 'string' && envVal.trim() !== '', `${RECEIPT_ENV_VAR} must be a non-empty file path string`);
+    validateReceiptPathValue(envVal, RECEIPT_ENV_VAR);
+    [effective, source] = [envVal, 'env'];
+  }
+  if (cliReceiptPath !== undefined) {
+    validateReceiptPathValue(cliReceiptPath, '--receipt');
+    [effective, source] = [cliReceiptPath, 'cli'];
+  }
+  return { receiptPath: typeof effective === 'string' ? expandHomePath(effective.trim()) : null, source };
+}
+
+function resolveCanonicalPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  const tail = [];
+  let cur = abs;
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  try { return path.join(fs.realpathSync(cur), ...tail); }
+  catch { return abs; }
+}
+
+export function checkInRepoReceiptPath(repoDir, absReceipt) {
+  let realRepoDir = path.resolve(repoDir);
+  try {
+    if (!fs.statSync(realRepoDir).isDirectory()) return null;
+    realRepoDir = fs.realpathSync(realRepoDir);
+  } catch { return null; }
+  const topRaw = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
+  if (!topRaw) return null;
+  let gitTop = topRaw.trim();
+  try { gitTop = fs.realpathSync(gitTop); } catch {}
+  const canonicalReceipt = resolveCanonicalPath(absReceipt);
+  const caseFold = process.platform === 'darwin' || process.platform === 'win32';
+  const rel = path.relative(caseFold ? gitTop.toLowerCase() : gitTop, caseFold ? canonicalReceipt.toLowerCase() : canonicalReceipt);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  const origRel = path.relative(gitTop, canonicalReceipt);
+  const posixRel = normalizeRelPath(caseFold && (origRel.startsWith('..') || path.isAbsolute(origRel)) ? rel : origRel);
+  const relLower = posixRel.toLowerCase();
+  if (!posixRel || relLower === '.git' || relLower.startsWith('.git/')) {
+    return `Refusing to write receipt inside .git directory: ${absReceipt}`;
+  }
+  if (execGit(gitTop, ['ls-files', '--error-unmatch', '--', posixRel]) !== null) {
+    return `Refusing to write receipt to Git-tracked path: ${posixRel}`;
+  }
+  if (execGit(gitTop, ['check-ignore', '-q', '--', posixRel]) === null) {
+    return `Refusing to write receipt to unignored in-repo path: ${posixRel}. Add it to .gitignore (or .git/info/exclude) or choose a path outside the repository.`;
+  }
+  return null;
+}
+
 function assertValidConfig(cfg) {
   reqCfg(isObj(cfg), 'Config must be a JSON object');
   reqCfg(cfg.version === 1, 'Config version must be 1');
+  validateReceiptPathValue(cfg.receiptPath, 'receiptPath');
   reqCfg(isOptBool(cfg.alwaysRequireReview), 'alwaysRequireReview must be a boolean');
   for (const field of ['protectedPaths', 'antiBypassPatterns']) {
     const v = cfg[field];
@@ -605,6 +725,7 @@ const makeReport = (repoDir, mode, overrides = {}) => ({
 export function evaluateRepoGate({
   repoDir = process.cwd(), baseRef = undefined, configPath = DEFAULT_CONFIG_PATH,
   mode = 'uncommitted', rework = false, humanApproved = false,
+  globalConfigPath = undefined, env = process.env,
 } = {}) {
   const validation = validateRepoAndBase(repoDir, baseRef, { mode });
   if (!validation.ok) return makeReport(validation.resolvedDir, mode, { error: validation.error });
@@ -633,6 +754,11 @@ export function evaluateRepoGate({
     let [cfg, cfgError] = [null, undefined];
     try { cfg = loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix); }
     catch (err) { cfgError = err instanceof Error ? err.message : String(err); reasons.push(`gate_config_invalid: ${cfgError}`); }
+    try { resolveReceiptSetting({ repoDir: realRepoDir, configPath, projectCfg: cfg, globalConfigPath, env }); }
+    catch (err) {
+      const ovErr = err instanceof Error ? err.message : String(err);
+      return makeReport(resolvedDir, mode, { error: ovErr });
+    }
     if (cfg?.alwaysRequireReview) reasons.push(`always_require_review: ${configPath} mandates review on every change`);
 
     const diffArgsList = getSnapshotDiffArgs(mode, baseCommit);
