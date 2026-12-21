@@ -1,0 +1,79 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: { contents: read }
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run unit tests
+        run: node --test tests/trust-gates.test.mjs
+      - name: Check JS syntax, JSON, and markdown hygiene
+        run: |
+          node -e '
+            const fs = require("node:fs"), path = require("node:path"), { execFileSync } = require("node:child_process");
+            for (const f of ["skills/trust-gates/assets/node/gate-check.mjs", "skills/trust-gates/assets/node/run-gates.mjs", "tests/trust-gates.test.mjs"]) {
+              execFileSync(process.execPath, ["--check", f], { stdio: "inherit" });
+            }
+            for (const f of ["skills/trust-gates/assets/node/trust-gates.example.json", ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json"]) {
+              JSON.parse(fs.readFileSync(f, "utf8"));
+            }
+            const md = ["README.md"];
+            (function walk(d) {
+              for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+                const p = path.join(d, e.name);
+                e.isDirectory() ? walk(p) : p.endsWith(".md") && md.push(p);
+              }
+            })("skills/trust-gates");
+            const slugify = (s) => s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").toLowerCase().trim().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
+            const cache = new Map(), errors = [];
+            const scan = (abs) => {
+              if (cache.has(abs)) return cache.get(abs);
+              const anchors = new Set(), seen = new Map(), links = [];
+              let fence = null;
+              for (const [i, line] of fs.readFileSync(abs, "utf8").split(/\r?\n/).entries()) {
+                const fm = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+                if (fm) {
+                  if (!fence) fence = { ch: fm[1][0], len: fm[1].length };
+                  else if (fm[1][0] === fence.ch && fm[1].length >= fence.len && !fm[2].trim()) fence = null;
+                  continue;
+                }
+                if (fence) continue;
+                const hm = line.match(/^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
+                if (hm) { const base = slugify(hm[1]), n = seen.get(base) || 0; seen.set(base, n + 1); anchors.add(n ? `${base}-${n}` : base); }
+                for (const m of line.replace(/`+[^`]*`+/g, "").matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
+                  links.push([i + 1, m[1].trim().split(/\s+/)[0].replace(/^<|>$/g, "")]);
+                }
+              }
+              if (fence) errors.push(`${path.relative(process.cwd(), abs)}: unclosed code fence`);
+              const info = { anchors, links }; cache.set(abs, info); return info;
+            };
+            for (const f of md) {
+              const abs = path.resolve(f);
+              for (const [line, raw] of scan(abs).links) {
+                if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(raw)) continue;
+                const [filePart, hashPart] = raw.split("#");
+                const target = filePart ? path.resolve(path.dirname(abs), decodeURIComponent(filePart.split("?")[0])) : abs;
+                if (!fs.existsSync(target)) { errors.push(`${f}:${line}: missing target ${raw}`); continue; }
+                if (hashPart && fs.statSync(target).isFile() && target.endsWith(".md") && !scan(target).anchors.has(decodeURIComponent(hashPart).toLowerCase())) {
+                  errors.push(`${f}:${line}: missing anchor #${hashPart} in ${path.relative(process.cwd(), target)}`);
+                }
+              }
+            }
+            if (errors.length) { console.error(errors.join("\n")); process.exit(1); }
+            console.log(`Hygiene OK: 3 JS, 3 JSON, ${md.length} Markdown files.`);
+          '
