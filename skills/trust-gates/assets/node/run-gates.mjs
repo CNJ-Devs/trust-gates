@@ -3,8 +3,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  DEFAULT_CONFIG_PATH, checkInRepoReceiptPath, evaluateRepoGate, expandHomePath, isMainScript, isSymlink,
-  loadRepoConfig, parseCommonCli, resolveReceiptSetting, validateReceiptPathValue, validateRepoAndBase,
+  BASELINE_CONFIG_FILENAME, DEFAULT_CONFIG_PATH, checkExternalPathContainment, checkFileTypeIfExists,
+  checkInRepoReceiptPath, evaluateRepoGate, expandHomePath, findSymlinkInPath, isMainScript,
+  loadConfigFileStrict, loadRepoConfig, parseCommonCli, resolveExternalContext, resolveReceiptSetting,
+  validateReceiptPathValue, validateRepoAndBase,
 } from './gate-check.mjs';
 
 const SKIP_WORDS = '(?:skipped|skips|todo|xfailed|xpassed|ignored)';
@@ -24,26 +26,29 @@ function hasSkippedTestsOutput(stdout = '', stderr = '') {
   return SKIPPED_OUTPUT_PATTERNS.some(re => re.test(combined));
 }
 
-function findSymlinkInReceiptPath(absReceipt) {
-  let norm = absReceipt;
-  if (process.platform === 'darwin') {
-    // Resolve only macOS system aliases so later symlink components remain visible to the receipt guard.
-    const lower = norm.toLowerCase();
-    for (const r of ['/tmp', '/var', '/etc']) {
-      if (lower === r || lower.startsWith(`${r}${path.sep}`)) {
-        try { norm = fs.realpathSync(r) + norm.slice(r.length); } catch {}
-        break;
-      }
-    }
+function seedExternalBaseline(extCtx, realRepoDir, cfg) {
+  const { absWorkspace, baselinePath, hadBaseline, forbiddenRoots } = extCtx;
+  if (!baselinePath || !cfg || hadBaseline) return { seeded: false, error: null };
+  const symDir = findSymlinkInPath(absWorkspace);
+  if (symDir) return { seeded: false, error: `--workspace must not be or traverse a symbolic link: ${symDir}` };
+  const contErr = checkExternalPathContainment(baselinePath, BASELINE_CONFIG_FILENAME, realRepoDir, { forbiddenRoots });
+  if (contErr) return { seeded: false, error: contErr };
+  try {
+    fs.mkdirSync(absWorkspace, { recursive: true });
+    const symPost = findSymlinkInPath(baselinePath);
+    if (symPost) return { seeded: false, error: `${BASELINE_CONFIG_FILENAME} must not be or traverse a symbolic link: ${symPost}` };
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(baselinePath, flags, 0o644);
+    try { fs.writeFileSync(fd, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8'); }
+    finally { fs.closeSync(fd); }
+    return { seeded: true, error: null };
+  } catch (err) {
+    if (err?.code === 'EEXIST') return { seeded: false, error: `${BASELINE_CONFIG_FILENAME} already exists; refusing to overwrite` };
+    return { seeded: false, error: `Failed to initialize ${BASELINE_CONFIG_FILENAME}: ${err instanceof Error ? err.message : String(err)}` };
   }
-  if (isSymlink(absReceipt) || isSymlink(norm)) return absReceipt;
-  for (let cur = path.dirname(norm); cur && cur !== path.dirname(cur); cur = path.dirname(cur)) {
-    if (isSymlink(cur)) return cur;
-  }
-  return null;
 }
 
-function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false) {
+function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false, { externalMode = false, realRepoDir = null } = {}) {
   const receipt = {
     schema: 'trust-gates/receipt/v1', overall_status: 'failed', verified_at: new Date().toISOString(),
     node_version: process.version, repo_dir: resolvedDir, over_budget_gates: [],
@@ -65,20 +70,21 @@ function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false) {
     failWrite(`Refusing to write receipt to directory path: ${absReceipt}`);
     return receipt;
   }
-  try {
-    if (fs.existsSync(absReceipt) && fs.statSync(absReceipt).isDirectory()) {
-      failWrite(`Refusing to write receipt to directory path: ${absReceipt}`);
-      return receipt;
-    }
-  } catch {}
+  const typeErr = checkFileTypeIfExists(absReceipt, 'receiptPath', 'file');
+  if (typeErr) {
+    failWrite(typeErr);
+    return receipt;
+  }
   const guardSym = () => {
-    const hit = findSymlinkInReceiptPath(absReceipt);
+    const hit = findSymlinkInPath(absReceipt);
     if (!hit) return false;
     failWrite(`Refusing to write receipt through symbolic link: ${hit}`);
     return true;
   };
   if (guardSym()) return receipt;
-  const repoErr = checkInRepoReceiptPath(resolvedDir, absReceipt);
+  const repoErr = externalMode
+    ? checkExternalPathContainment(absReceipt, 'receiptPath', realRepoDir ?? resolvedDir)
+    : checkInRepoReceiptPath(resolvedDir, absReceipt);
   if (repoErr) {
     failWrite(repoErr);
     return receipt;
@@ -86,10 +92,16 @@ function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false) {
   try {
     fs.mkdirSync(path.dirname(absReceipt), { recursive: true });
     if (!guardSym()) {
-      const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0);
+      const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
       const fd = fs.openSync(absReceipt, flags, 0o666);
-      try { fs.writeFileSync(fd, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8'); }
-      finally { fs.closeSync(fd); }
+      try {
+        if (!fs.fstatSync(fd).isFile()) {
+          failWrite(`Refusing to write receipt to non-regular file: ${absReceipt}`);
+          return receipt;
+        }
+        fs.ftruncateSync(fd, 0);
+        fs.writeFileSync(fd, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+      } finally { fs.closeSync(fd); }
     }
   } catch (err) {
     failWrite(`Failed to write receipt to ${absReceipt}: ${err instanceof Error ? err.message : String(err)}`);
@@ -98,19 +110,25 @@ function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false) {
 }
 
 export function runTrustGates({
-  repoDir = process.cwd(), baseRef = undefined, configPath = DEFAULT_CONFIG_PATH, mode = 'uncommitted',
+  repoDir = process.cwd(), baseRef = undefined, configPath = undefined, mode = 'uncommitted',
   rework = false, humanApproved = false, receiptPath = undefined, allowEmptyGates = false, streamLogsToStderr = true,
-  globalConfigPath = undefined, env = process.env,
+  globalConfigPath = undefined, env = process.env, workspaceDir = undefined, baseConfigPath = undefined,
 } = {}) {
   const emitErr = msg => streamLogsToStderr && process.stderr.write(`${msg}\n`);
-  const pre = evaluateRepoGate({ repoDir, baseRef, configPath, mode, rework, humanApproved, globalConfigPath, env });
+  const pre = evaluateRepoGate({
+    repoDir, baseRef, configPath, mode, rework, humanApproved, globalConfigPath, env,
+    workspaceDir, baseConfigPath,
+  });
   let effectiveReceipt = null;
+  const externalMode = workspaceDir !== undefined;
+  const wsField = pre.workspace_dir ? { workspace_dir: pre.workspace_dir } : {};
+  let cachedRealRepoDir = null;
   const abort = (msg, extra, outPath = effectiveReceipt) => {
     emitErr(msg);
     return finalizeReceipt(outPath, pre.repo_dir, {
-      mode, base_ref: null, working_tree_hash: null,
+      ...wsField, mode, base_ref: null, working_tree_hash: null,
       review_gate: pre.review_gate, gate_weakening: pre.gate_weakening, ...extra,
-    }, streamLogsToStderr);
+    }, streamLogsToStderr, { externalMode, realRepoDir: cachedRealRepoDir });
   };
   if (pre.error) {
     let explicit = null;
@@ -118,7 +136,24 @@ export function runTrustGates({
     if (receiptPath !== undefined) {
       try {
         validateReceiptPathValue(receiptPath, '--receipt');
-        explicit = typeof receiptPath === 'string' ? expandHomePath(receiptPath.trim()) : null;
+        const expanded = typeof receiptPath === 'string' ? expandHomePath(receiptPath.trim()) : null;
+        if (expanded && externalMode) {
+          // Only write an error receipt if it is absolute and strictly outside the target repo (never into a rejected workspace).
+          if (path.isAbsolute(expanded)) {
+            const rv = validateRepoAndBase(repoDir, baseRef, { mode });
+            const absR = path.resolve(expanded);
+            if (
+              rv.ok && !findSymlinkInPath(absR)
+              && !checkFileTypeIfExists(absR, '--receipt', 'file')
+              && !checkExternalPathContainment(absR, '--receipt', rv.realRepoDir)
+            ) {
+              cachedRealRepoDir = rv.realRepoDir;
+              explicit = absR;
+            }
+          }
+        } else {
+          explicit = expanded;
+        }
       } catch (err) {
         combinedErr = `${combinedErr}; ${err instanceof Error ? err.message : String(err)}`;
       }
@@ -126,12 +161,28 @@ export function runTrustGates({
     return abort(`[trust-gates] ${combinedErr}`, { error: combinedErr }, explicit);
   }
   const { resolvedDir, realRepoDir, repoPrefix } = validateRepoAndBase(repoDir, baseRef, { mode });
+  cachedRealRepoDir = realRepoDir;
+  let extCtx;
+  try {
+    extCtx = resolveExternalContext({ realRepoDir, workspaceDir, configPath, baseConfigPath });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return abort(`[trust-gates] ${msg}`, { error: msg }, null);
+  }
+  const displayConfig = extCtx.displayConfig;
   let [cfg, config_error] = [null, undefined];
-  try { cfg = loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix); }
-  catch (err) { config_error = err instanceof Error ? err.message : String(err); emitErr(`[trust-gates] Config error: ${config_error}`); }
+  try {
+    cfg = extCtx.externalMode
+      ? loadConfigFileStrict(extCtx.absConfig, displayConfig)
+      : loadRepoConfig(realRepoDir, configPath ?? DEFAULT_CONFIG_PATH, mode === 'branch' ? 'HEAD' : null, repoPrefix);
+  } catch (err) {
+    config_error = err instanceof Error ? err.message : String(err);
+    emitErr(`[trust-gates] Config error: ${config_error}`);
+  }
   try {
     effectiveReceipt = resolveReceiptSetting({
       repoDir: realRepoDir, configPath, projectCfg: cfg, cliReceiptPath: receiptPath, globalConfigPath, env,
+      workspaceDir, extCtx,
     }).receiptPath;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -148,10 +199,21 @@ export function runTrustGates({
   let failed = Boolean(config_error);
   if (!failed && declared.length === 0 && !allowEmptyGates) {
     failed = true;
+    const where = extCtx.externalMode ? extCtx.absWorkspace : resolvedDir;
     config_error = cfg === null
-      ? `No ${configPath} found in ${resolvedDir}. Run bootstrap or pass --allow-empty-gates.`
-      : `No gates declared in ${configPath}. Add at least one gate command to avoid fake-green verification.`;
+      ? `No ${extCtx.externalMode ? path.basename(extCtx.absConfig) : displayConfig} found in ${where}. Run bootstrap or pass --allow-empty-gates.`
+      : `No gates declared in ${displayConfig}. Add at least one gate command to avoid fake-green verification.`;
     emitErr(`[trust-gates] ${config_error}`);
+  }
+
+  // Lock the external baseline on first valid non-weakening run (never overwrites an existing baseline).
+  if (!failed && extCtx.externalMode && extCtx.baselinePath && cfg !== null && !pre.gate_weakening.detected) {
+    const seed = seedExternalBaseline(extCtx, realRepoDir, cfg);
+    if (seed.error) {
+      return abort(`[trust-gates] ${seed.error}`, {
+        base_ref: pre.base_ref, working_tree_hash: pre.working_tree_hash, error: seed.error,
+      });
+    }
   }
 
   const [gates, overBudgetGates] = [[], []];
@@ -193,22 +255,26 @@ export function runTrustGates({
   }
 
   // A gate can modify its own checks while running. Verify the final tree before issuing the receipt.
-  const post = evaluateRepoGate({ repoDir: resolvedDir, baseRef, configPath, mode, rework, humanApproved, globalConfigPath, env });
+  const post = evaluateRepoGate({
+    repoDir: resolvedDir, baseRef, configPath, mode, rework, humanApproved, globalConfigPath, env,
+    workspaceDir, baseConfigPath,
+  });
   if (post.error || (!humanApproved && (post.gate_weakening.detected || post.review_gate.human_approval_required))) {
     failed = true;
   }
   return finalizeReceipt(effectiveReceipt, resolvedDir, {
-    overall_status: failed ? 'failed' : 'passed', mode,
+    ...wsField, overall_status: failed ? 'failed' : 'passed', mode,
     base_ref: post.base_ref, working_tree_hash: post.working_tree_hash,
     ...(post.error ? { error: post.error } : {}), ...(config_error ? { config_error } : {}),
     over_budget_gates: overBudgetGates, review_gate: post.review_gate,
     gate_weakening: post.gate_weakening, gates,
-  }, streamLogsToStderr);
+  }, streamLogsToStderr, { externalMode, realRepoDir });
 }
 
 const USAGE = `Usage: run-gates.mjs [options]
   --repo <dir> --base <ref> --mode <uncommitted|branch> --branch --config <path>
-  --receipt <path> --rework --human-approved --allow-empty-gates --quiet -h|--help
+  --workspace <dir> --base-config <path> --receipt <path> --rework --human-approved
+  --allow-empty-gates --quiet -h|--help
 `;
 
 function main() {
@@ -219,6 +285,7 @@ function main() {
   if (!v) return;
   const receipt = runTrustGates({
     repoDir: v.repo, baseRef: v.base, configPath: v.config, mode: v.mode, receiptPath: v.receipt,
+    workspaceDir: v.workspace, baseConfigPath: v['base-config'],
     rework: v.rework, humanApproved: v['human-approved'],
     allowEmptyGates: v['allow-empty-gates'], streamLogsToStderr: !v.quiet,
   });

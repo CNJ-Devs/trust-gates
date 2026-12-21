@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 export const DEFAULT_CONFIG_PATH = 'trust-gates.json';
+export const BASELINE_CONFIG_FILENAME = 'trust-gates.baseline.json';
 export const RECEIPT_ENV_VAR = 'TRUST_GATES_RECEIPT_PATH';
 export const VALID_MODES = new Set(['uncommitted', 'branch']);
 export const DEFAULT_BLAST_RADIUS = Object.freeze({ maxFiles: 5, maxChangedLines: 120 });
@@ -18,7 +19,7 @@ export const DEFAULT_PROTECTED_PATTERNS = Object.freeze([
   'scripts/verify*', 'scripts/check-*', 'scripts/smoke-test*', 'scripts/gate*', 'scripts/run-*',
   'skills/*/scripts/verify*', 'skills/*/scripts/check-*', 'skills/*/scripts/smoke-test*',
   'skills/*/scripts/gate*', 'skills/*/scripts/run-*',
-  'Makefile', '.github/workflows/**', 'schemas/**', 'skills/*/SKILL.md', 'skills/*/playbooks/**',
+  'Makefile', '.github/workflows/**', '.gitlab-ci.yml', '.gitlab/ci/**', 'schemas/**', 'skills/*/SKILL.md', 'skills/*/playbooks/**',
   'skills/*/references/**', 'trust-gates.json', 'AGENTS.md', 'CLAUDE.md', 'package.json',
   'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'Cargo.lock', 'poetry.lock', 'go.sum',
   'Dockerfile*', 'compose*.yml', 'compose*.yaml', 'docker-compose*.yml', 'docker-compose*.yaml',
@@ -38,7 +39,7 @@ export const DEFAULT_ANTI_BYPASS_PATTERNS = Object.freeze([
 
 const TEST_FILE_RE = /(?:(^|\/)(tests?|__tests__|e2e|spec|specs)\/.*|\.(test|spec)\.[^/]+$)/i;
 const GATE_FILE_RE =
-  /^(?:Makefile|\.github\/workflows\/.+|(?:skills\/[^/]+\/)?scripts\/(?:verify|check-|smoke-test|gate|run-).*)$/i;
+  /^(?:Makefile|\.github\/workflows\/.+|\.gitlab-ci\.yml|\.gitlab\/ci\/.+|(?:skills\/[^/]+\/)?scripts\/(?:verify|check-|smoke-test|gate|run-).*)$/i;
 const ASSERT_RE = new RegExp(
   '(?:\\b(?:expect|assert(?:\\.[a-zA-Z0-9_]+)?)\\s*\\(|\\bassert(?:_eq|_ne|_matches)?!\\s*\\(' +
     '|(?:^|\\n)[ \\t]*assert\\b|\\bprocess\\.exit\\s*\\(|\\bsys\\.exit\\s*\\(|\\bexit\\s+1\\b|\\bthrow\\b)',
@@ -49,8 +50,22 @@ const SKIP_SOURCE_RE = new RegExp(
     '|\\{[^}\\r\\n]*\\b(?:skip|todo|only)\\s*:\\s*(?:true\\b|[\'"]))',
   'g'
 );
-const CI_DEMOTION_RE = /(?:^[ \t]*continue-on-error\s*:\s*true\b|^[ \t]*if\s*:\s*false\b|\|\|\s*true\b)/gm;
+const CI_DEMOTION_RE = new RegExp(
+  '(?:(?:^[ \\t]*(?:-\\s+)?|[{,]\\s*)(?:' +
+    'continue-on-error\\s*:\\s*(?:"|\')?true\\b' +
+    '|if\\s*:\\s*(?:"|\')?false\\b' +
+    '|allow_failure\\s*:\\s*(?:"|\')?true\\b' +
+    '|when\\s*:\\s*(?:"|\')?(?:never|manual)\\b' +
+    '|exit_codes\\s*:' +
+  ')|\\|\\|\\s*true\\b)',
+  'gim'
+);
 const CI_STEP_RE = /^[ \t]*(?:-\s*)?(?:run|uses)\s*:/gm;
+const GITLAB_CI_FILE_RE = /^(?:\.gitlab-ci\.yml|\.gitlab\/ci\/.+)$/i;
+const GITLAB_RESERVED_KEYS = new Set([
+  'stages', 'variables', 'default', 'include', 'workflow', 'image',
+  'services', 'before_script', 'after_script', 'cache', 'spec',
+]);
 const GIT_MAX_BUFFER = 32 * 1024 * 1024;
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
 
@@ -84,6 +99,7 @@ function execGit(repoDir, args, strict = false, encoding = 'utf8') {
   try {
     return execFileSync('git', args, {
       cwd: repoDir, encoding, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
     });
   } catch (err) {
     if (err?.code === 'ENOBUFS') {
@@ -130,7 +146,8 @@ export function parseCommonCli(usage, extraOptions = {}) {
       options: {
         repo: { type: 'string', default: process.cwd() }, base: { type: 'string' },
         mode: { type: 'string', default: 'uncommitted' }, branch: { type: 'boolean', default: false },
-        config: { type: 'string', default: DEFAULT_CONFIG_PATH }, rework: { type: 'boolean', default: false },
+        config: { type: 'string' }, workspace: { type: 'string' }, 'base-config': { type: 'string' },
+        rework: { type: 'boolean', default: false },
         'human-approved': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false }, ...extraOptions,
       },
@@ -227,6 +244,61 @@ function inspectCiWorkflowYaml(yamlText) {
   return { triggers, jobs, steps: countMatches(yamlText, CI_STEP_RE), yamlError: st.yamlError };
 }
 
+function inspectGitLabCiYaml(yamlText) {
+  const jobs = new Set();
+  const jobSteps = new Map();
+  const st = { stack: [], quote: null, yamlError: null };
+  let [curJob, scriptIndent, blockIndent, hasContent] = [null, null, null, false];
+  const bump = (n = 1) => {
+    if (curJob && !curJob.startsWith('.')) jobSteps.set(curJob, (jobSteps.get(curJob) ?? 0) + n);
+  };
+
+  for (const line of String(yamlText ?? '').split(/\r?\n/)) {
+    const emptyOrComment = !line.trim() || /^\s*#/.test(line);
+    if (st.quote === null && emptyOrComment) continue;
+    hasContent = true;
+    if (st.quote === null && /^\t/.test(line)) st.yamlError ??= 'leading tab indentation is invalid in YAML';
+    const indent = line.match(/^(\s*)/)[1].length;
+    if (blockIndent !== null) { if (indent > blockIndent) continue; blockIndent = null; }
+    const stripped = scanYamlSyntaxLine(line, st);
+    if (st.quote === null && st.stack.length === 0 && /:\s*[|>][+-]?\d*\s*$/.test(stripped)) blockIndent = indent;
+    if (emptyOrComment) continue;
+
+    if (indent === 0 && !/^-/.test(line)) {
+      scriptIndent = null;
+      const keyMatch = stripped.match(/^(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^:\r\n]+(?::[^:\s\r\n]+)*)):(?:\s|$)/);
+      const key = keyMatch ? (keyMatch[1] ?? keyMatch[2] ?? keyMatch[3]).trim() : null;
+      curJob = key && !GITLAB_RESERVED_KEYS.has(key) ? key : null;
+      if (curJob) {
+        jobs.add(curJob);
+        if (!curJob.startsWith('.') && !jobSteps.has(curJob)) jobSteps.set(curJob, 0);
+      }
+      continue;
+    }
+    if (!curJob) continue;
+    if (scriptIndent !== null && indent <= scriptIndent && !/^\s*-/.test(stripped)) scriptIndent = null;
+    const scriptMatch = stripped.match(/^[ \t]*script\s*:\s*(.*)$/);
+    if (scriptMatch) {
+      scriptIndent = indent;
+      const val = scriptMatch[1].trim();
+      if (val && !/^(?:\[\s*\]|null|~|""|'')$/i.test(val)) {
+        if (val.startsWith('[') && val.endsWith(']')) {
+          const items = val.slice(1, -1).split(',').map(s => s.trim()).filter(Boolean);
+          bump(items.length);
+        } else {
+          bump(1);
+        }
+      }
+      continue;
+    }
+    if (scriptIndent !== null && /^\s*-\s+\S/.test(stripped)) bump(1);
+  }
+  if (!hasContent) st.yamlError ??= 'empty YAML';
+  else if (st.quote !== null) st.yamlError ??= `unclosed quote (${st.quote})`;
+  else if (st.stack.length > 0) st.yamlError ??= `unclosed "${st.stack.at(-1)}"`;
+  return { jobs, jobSteps, yamlError: st.yamlError };
+}
+
 export function validateRepoAndBase(repoDir = process.cwd(), baseRef = undefined, { mode = 'uncommitted' } = {}) {
   const resolvedDir = path.resolve(repoDir);
   const fail = (error, extra = {}) => ({ ok: false, resolvedDir, error, ...extra });
@@ -299,17 +371,271 @@ export function getDefaultGlobalConfigPath(env = process.env) {
 }
 
 export function expandHomePath(p) {
-  if (p.startsWith('~/') || (process.platform === 'win32' && p.startsWith('~\\'))) {
-    return path.join(os.homedir(), p.slice(2));
+  if (typeof p !== 'string') return p;
+  const trimmed = p.trim();
+  if (trimmed === '~' || /^~[\\/]+$/.test(trimmed)) {
+    throw new Error(`Invalid home path "${p}": bare "~" and "~/" are not allowed`);
+  }
+  if (trimmed.startsWith('~/') || (process.platform === 'win32' && trimmed.startsWith('~\\'))) {
+    const expanded = path.join(os.homedir(), trimmed.slice(2));
+    if (path.resolve(expanded) === path.resolve(os.homedir())) {
+      throw new Error(`Invalid home path "${p}": bare "~" and "~/" are not allowed`);
+    }
+    return expanded;
   }
   return p;
 }
 
-function loadOverrideConfig(absPath, displayPath) {
-  reqCfg(!isSymlink(absPath), `${displayPath} must not be a symbolic link`);
-  if (!fs.existsSync(absPath)) return null;
+export function normalizeCliPath(raw, label, { allowTrailingSlash = false } = {}) {
+  reqCfg(typeof raw === 'string', `${label} must be a non-empty path string`);
+  const trimmed = raw.trim();
+  reqCfg(Boolean(trimmed) && !trimmed.includes('\0'), `${label} must be a non-empty path string`);
+  reqCfg(trimmed !== '~' && !/^~[\\/]+$/.test(trimmed), `${label} must not be bare "~" or "~/"`);
+  if (!allowTrailingSlash) {
+    reqCfg(!/[\\/]$/.test(trimmed) && !/(?:^|[\\/])\.{1,2}$/.test(trimmed),
+      `${label} must be a file path, not a directory`);
+  }
+  const expanded = expandHomePath(trimmed);
+  if (trimmed.startsWith('~') && path.resolve(expanded) === path.resolve(os.homedir())) {
+    throw new Error(`${label} must not resolve to bare home directory ("~/" or "~/./")`);
+  }
+  return expanded;
+}
+
+const caseFoldPath = p => (process.platform === 'darwin' || process.platform === 'win32' ? p.toLowerCase() : p);
+
+function isSameOrSubpath(parent, child) {
+  const rel = path.relative(caseFoldPath(parent), caseFoldPath(child));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export function findSymlinkInPath(absPath) {
+  const resolved = path.resolve(absPath);
+  let norm = resolved;
+  if (process.platform === 'darwin') {
+    // Resolve only macOS system aliases so later symlink components remain visible to path guards.
+    const lower = norm.toLowerCase();
+    for (const r of ['/tmp', '/var', '/etc']) {
+      if (lower === r || lower.startsWith(`${r}${path.sep}`)) {
+        try { norm = fs.realpathSync(r) + norm.slice(r.length); } catch {}
+        break;
+      }
+    }
+  }
+  if (isSymlink(resolved) || isSymlink(norm)) return resolved;
+  for (let cur = path.dirname(norm); cur && cur !== path.dirname(cur); cur = path.dirname(cur)) {
+    if (isSymlink(cur)) return cur;
+  }
+  return null;
+}
+
+export function checkFileTypeIfExists(absPath, label, kind) {
+  let st;
+  try { st = fs.lstatSync(absPath); } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    return `Cannot inspect ${label}: ${absPath} (${err.message})`;
+  }
+  if (st.isSymbolicLink()) return `${label} must not be a symbolic link: ${absPath}`;
+  if (kind === 'file' && !st.isFile()) return `${label} must be a regular file: ${absPath}`;
+  if (kind === 'dir' && !st.isDirectory()) return `${label} must be a directory: ${absPath}`;
+  return null;
+}
+
+function readRegularFileUtf8(absPath, label, { checkAncestors = true } = {}) {
+  if (checkAncestors) {
+    const symHit = findSymlinkInPath(absPath);
+    reqCfg(!symHit, `${label} must not be or traverse a symbolic link: ${symHit}`);
+  } else {
+    reqCfg(!isSymlink(absPath), `${label} must not be a symbolic link`);
+  }
+  const typeErr = checkFileTypeIfExists(absPath, label, 'file');
+  reqCfg(!typeErr, typeErr);
+  let fd;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  try { fd = fs.openSync(absPath, flags); } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    if (err?.code === 'ELOOP') throw new Error(`${label} must not be a symbolic link: ${absPath}`);
+    throw err;
+  }
+  try {
+    reqCfg(fs.fstatSync(fd).isFile(), `${label} must be a regular file: ${absPath}`);
+    return fs.readFileSync(fd, 'utf8');
+  } finally { fs.closeSync(fd); }
+}
+
+function collectGitMetadataRoots(realRepoDir) {
+  const roots = new Set();
+  const add = (p) => {
+    if (!p) return;
+    const abs = path.resolve(p);
+    roots.add(abs);
+    try { roots.add(fs.realpathSync(abs)); } catch {}
+  };
+  const gitDirRaw = execGit(realRepoDir, ['rev-parse', '--absolute-git-dir']);
+  if (gitDirRaw) add(gitDirRaw.trim());
+  const commonDirRaw = execGit(realRepoDir, ['rev-parse', '--git-common-dir']);
+  if (commonDirRaw) {
+    const cd = commonDirRaw.trim();
+    add(path.isAbsolute(cd) ? cd : path.resolve(realRepoDir, cd));
+  }
+  return [...roots];
+}
+
+function collectRepoForbiddenRoots(realRepoDir) {
+  const roots = new Set();
+  const add = (p) => {
+    if (!p) return;
+    const abs = path.resolve(p);
+    roots.add(abs);
+    try { roots.add(fs.realpathSync(abs)); } catch {}
+  };
+  add(realRepoDir);
+  const gitTopRaw = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
+  const gitTop = gitTopRaw ? gitTopRaw.trim() : null;
+  if (gitTop) add(gitTop);
+  for (const m of collectGitMetadataRoots(realRepoDir)) add(m);
+
+  // Walk enclosing submodule superprojects (with cycle guard).
+  let cur = gitTop || realRepoDir;
+  const seen = new Set();
+  for (;;) {
+    const key = caseFoldPath(cur);
+    if (seen.has(key)) break;
+    seen.add(key);
+    const superRaw = execGit(cur, ['rev-parse', '--show-superproject-working-tree']);
+    const superTop = superRaw ? superRaw.trim() : '';
+    if (!superTop) break;
+    add(superTop);
+    for (const m of collectGitMetadataRoots(superTop)) add(m);
+    cur = superTop;
+  }
+  return { gitTop: gitTop ? resolveCanonicalPath(gitTop) : resolveCanonicalPath(realRepoDir), roots: [...roots] };
+}
+
+export function checkExternalPathContainment(
+  absPath, label, realRepoDir, { disallowAncestorOfRepo = false, forbiddenRoots = null } = {}
+) {
+  const { gitTop, roots } = forbiddenRoots ?? collectRepoForbiddenRoots(realRepoDir);
+  const resolved = path.resolve(absPath);
+  const canonical = resolveCanonicalPath(resolved);
+
+  for (const root of roots) {
+    if (isSameOrSubpath(root, canonical) || isSameOrSubpath(root, resolved)) {
+      return `${label} must be outside target repository and Git metadata: ${resolved} (inside ${root})`;
+    }
+  }
+  if (disallowAncestorOfRepo && (isSameOrSubpath(canonical, gitTop) || isSameOrSubpath(resolved, gitTop))) {
+    return `${label} must not enclose target repository: ${resolved} (encloses ${gitTop})`;
+  }
+
+  let probe = resolved;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (fs.existsSync(probe)) {
+    let probeDir = probe;
+    try { if (!fs.statSync(probe).isDirectory()) probeDir = path.dirname(probe); } catch { probeDir = path.dirname(probe); }
+    const probeTopRaw = execGit(probeDir, ['rev-parse', '--show-toplevel']);
+    if (probeTopRaw) {
+      const probeTop = resolveCanonicalPath(probeTopRaw.trim());
+      if (isSameOrSubpath(probeTop, gitTop)) {
+        return `${label} must not be inside an enclosing parent repository of target: ${resolved} (enclosing repo ${probeTop})`;
+      }
+    }
+    const probeGitDirRaw = execGit(probeDir, ['rev-parse', '--absolute-git-dir']);
+    if (probeGitDirRaw) {
+      const probeGitDir = resolveCanonicalPath(probeGitDirRaw.trim());
+      const probeParent = path.dirname(probeGitDir);
+      if (
+        isSameOrSubpath(probeGitDir, gitTop)
+        || (path.basename(probeGitDir) === '.git' && isSameOrSubpath(probeParent, gitTop))
+      ) {
+        return `${label} must not be inside an enclosing parent repository Git directory: ${resolved} (${probeGitDir})`;
+      }
+    }
+  }
+  return null;
+}
+
+function assertSafeExternalFilePath(absPath, label, realRepoDir, forbiddenRoots, { mustExist = false } = {}) {
+  const symHit = findSymlinkInPath(absPath);
+  reqCfg(!symHit, `${label} must not be or traverse a symbolic link: ${symHit}`);
+  const typeErr = checkFileTypeIfExists(absPath, label, 'file');
+  reqCfg(!typeErr, typeErr);
+  if (mustExist) reqCfg(fs.existsSync(absPath), `${label} does not exist: ${absPath}`);
+  const contErr = checkExternalPathContainment(absPath, label, realRepoDir, { forbiddenRoots });
+  reqCfg(!contErr, contErr);
+}
+
+export function resolveExternalContext({
+  realRepoDir, workspaceDir = undefined, configPath = undefined, baseConfigPath = undefined,
+} = {}) {
+  const hasWorkspace = workspaceDir !== undefined;
+  const hasBaseConfig = baseConfigPath !== undefined;
+  if (!hasWorkspace && !hasBaseConfig) {
+    return { externalMode: false, absWorkspace: null, absConfig: null, absBaseConfig: null, baselinePath: null, displayConfig: configPath ?? DEFAULT_CONFIG_PATH };
+  }
+  const forbiddenRoots = collectRepoForbiddenRoots(realRepoDir);
+  let absWorkspace = null;
+  if (hasWorkspace) {
+    const expandedWs = normalizeCliPath(workspaceDir, '--workspace', { allowTrailingSlash: true });
+    absWorkspace = path.resolve(expandedWs);
+    const symHit = findSymlinkInPath(absWorkspace);
+    reqCfg(!symHit, `--workspace must not be or traverse a symbolic link: ${symHit}`);
+    const dirErr = checkFileTypeIfExists(absWorkspace, '--workspace', 'dir');
+    reqCfg(!dirErr, dirErr);
+    const contErr = checkExternalPathContainment(absWorkspace, '--workspace', realRepoDir, {
+      disallowAncestorOfRepo: true, forbiddenRoots,
+    });
+    reqCfg(!contErr, contErr);
+  }
+
+  let absConfig = null;
+  let displayConfig = configPath ?? DEFAULT_CONFIG_PATH;
+  if (hasWorkspace) {
+    if (configPath === undefined) {
+      absConfig = path.join(absWorkspace, DEFAULT_CONFIG_PATH);
+    } else {
+      const expandedCfg = normalizeCliPath(configPath, '--config');
+      absConfig = path.isAbsolute(expandedCfg) ? path.resolve(expandedCfg) : path.resolve(absWorkspace, expandedCfg);
+    }
+    displayConfig = absConfig;
+    assertSafeExternalFilePath(absConfig, '--config', realRepoDir, forbiddenRoots);
+  } else if (configPath !== undefined) {
+    const expandedCfg = normalizeCliPath(configPath, '--config');
+    displayConfig = expandedCfg;
+  }
+
+  let absBaseConfig = null;
+  if (hasBaseConfig) {
+    const expandedBase = normalizeCliPath(baseConfigPath, '--base-config');
+    absBaseConfig = hasWorkspace && !path.isAbsolute(expandedBase)
+      ? path.resolve(absWorkspace, expandedBase)
+      : path.resolve(expandedBase);
+    assertSafeExternalFilePath(absBaseConfig, '--base-config', realRepoDir, forbiddenRoots, { mustExist: true });
+  }
+
+  let baselinePath = null;
+  let hadBaseline = false;
+  if (hasWorkspace) {
+    const candidate = path.join(absWorkspace, BASELINE_CONFIG_FILENAME);
+    assertSafeExternalFilePath(candidate, BASELINE_CONFIG_FILENAME, realRepoDir, forbiddenRoots);
+    hadBaseline = fs.existsSync(candidate);
+    if (!hasBaseConfig || hadBaseline) baselinePath = candidate;
+  }
+  return {
+    externalMode: hasWorkspace, absWorkspace, absConfig, absBaseConfig, baselinePath, hadBaseline,
+    displayConfig, forbiddenRoots,
+  };
+}
+
+function loadOverrideConfig(absPath, displayPath, { checkAncestors = false } = {}) {
+  const raw = readRegularFileUtf8(absPath, displayPath, { checkAncestors });
+  if (raw === null) return null;
   let parsed;
-  try { parsed = JSON.parse(fs.readFileSync(absPath, 'utf8')); }
+  try { parsed = JSON.parse(raw); }
   catch (err) { throw new Error(`${displayPath}: ${err instanceof Error ? err.message : String(err)}`); }
   reqCfg(isObj(parsed), `${displayPath} must be a JSON object`);
   const disallowed = Object.keys(parsed).filter(k => !OVERRIDE_ALLOWED_KEYS.has(k));
@@ -321,13 +647,31 @@ function loadOverrideConfig(absPath, displayPath) {
 }
 
 export function resolveReceiptSetting({
-  repoDir = process.cwd(), configPath = DEFAULT_CONFIG_PATH, projectCfg = null,
+  repoDir = process.cwd(), configPath = undefined, projectCfg = null,
   cliReceiptPath = undefined, globalConfigPath = undefined, env = process.env,
+  workspaceDir = undefined, extCtx = null,
 } = {}) {
   const gPath = globalConfigPath !== undefined ? path.resolve(globalConfigPath) : getDefaultGlobalConfigPath(env);
-  const globalCfg = loadOverrideConfig(gPath, gPath);
-  const localLoc = resolveConfigLocation(repoDir, deriveLocalConfigPath(configPath));
-  const localCfg = loadOverrideConfig(localLoc.absConfig, localLoc.displayPath);
+  const globalCfg = loadOverrideConfig(gPath, gPath, { checkAncestors: false });
+
+  let localLoc;
+  let absWorkspace = null;
+  let forbiddenRoots = null;
+  let realRepoDir = path.resolve(repoDir);
+  try { realRepoDir = fs.realpathSync(repoDir); } catch {}
+
+  const useExternal = workspaceDir !== undefined || Boolean(extCtx?.externalMode);
+  if (useExternal) {
+    const ext = extCtx?.externalMode ? extCtx : resolveExternalContext({ realRepoDir, workspaceDir, configPath });
+    absWorkspace = ext.absWorkspace;
+    forbiddenRoots = ext.forbiddenRoots;
+    const localAbs = deriveLocalConfigPath(ext.absConfig);
+    assertSafeExternalFilePath(localAbs, localAbs, realRepoDir, forbiddenRoots);
+    localLoc = { absConfig: localAbs, displayPath: localAbs };
+  } else {
+    localLoc = resolveConfigLocation(repoDir, deriveLocalConfigPath(configPath ?? DEFAULT_CONFIG_PATH));
+  }
+  const localCfg = loadOverrideConfig(localLoc.absConfig, localLoc.displayPath, { checkAncestors: useExternal });
 
   // RFC 7396 cascade: omitted key inherits, explicit null clears, empty/invalid fails closed.
   let [effective, source] = [null, 'default'];
@@ -344,7 +688,22 @@ export function resolveReceiptSetting({
     validateReceiptPathValue(cliReceiptPath, '--receipt');
     [effective, source] = [cliReceiptPath, 'cli'];
   }
-  return { receiptPath: typeof effective === 'string' ? expandHomePath(effective.trim()) : null, source };
+  let resolvedReceipt = null;
+  if (typeof effective === 'string') {
+    const expanded = expandHomePath(effective.trim());
+    if (absWorkspace) {
+      resolvedReceipt = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(absWorkspace, expanded);
+      const symHit = findSymlinkInPath(resolvedReceipt);
+      reqCfg(!symHit, `receiptPath must not be or traverse a symbolic link: ${symHit}`);
+      const typeErr = checkFileTypeIfExists(resolvedReceipt, 'receiptPath', 'file');
+      reqCfg(!typeErr, typeErr);
+      const contErr = checkExternalPathContainment(resolvedReceipt, 'receiptPath', realRepoDir, { forbiddenRoots });
+      reqCfg(!contErr, contErr);
+    } else {
+      resolvedReceipt = expanded;
+    }
+  }
+  return { receiptPath: resolvedReceipt, source };
 }
 
 function resolveCanonicalPath(targetPath) {
@@ -408,9 +767,12 @@ function assertValidConfig(cfg) {
   }
   if (cfg.gates !== undefined) {
     reqCfg(Array.isArray(cfg.gates), 'gates must be an array');
+    const seenIds = new Set();
     for (const g of cfg.gates) {
       reqCfg(isObj(g) && typeof g.id === 'string' && g.id.trim() && typeof g.command === 'string' && g.command.trim(),
         'Each gate requires non-empty string id and command');
+      reqCfg(!seenIds.has(g.id), `Duplicate gate id "${g.id}"`);
+      seenIds.add(g.id);
       reqCfg(isOptPosInt(g.budgetMs), `Gate "${g.id}" budgetMs must be a positive integer`);
       reqCfg(isOptBool(g.allowSkipped), `Gate "${g.id}" allowSkipped must be a boolean`);
     }
@@ -419,7 +781,7 @@ function assertValidConfig(cfg) {
 }
 
 function resolveConfigLocation(repoDir, configPath = DEFAULT_CONFIG_PATH) {
-  const raw = String(configPath ?? '').trim() || DEFAULT_CONFIG_PATH;
+  const raw = configPath === undefined ? DEFAULT_CONFIG_PATH : normalizeCliPath(configPath, '--config');
   let realRepoDir = path.resolve(repoDir);
   try { realRepoDir = fs.realpathSync(repoDir); } catch {}
   const absConfig = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(realRepoDir, raw);
@@ -430,6 +792,18 @@ function resolveConfigLocation(repoDir, configPath = DEFAULT_CONFIG_PATH) {
   return { absConfig, repoRelConfig, displayPath: repoRelConfig ?? raw };
 }
 
+export function loadConfigFileStrict(absPath, displayPath, { required = false, checkAncestors = true } = {}) {
+  const raw = readRegularFileUtf8(absPath, displayPath, { checkAncestors });
+  if (raw === null) {
+    reqCfg(!required, `${displayPath} does not exist`);
+    return null;
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch (err) { throw new Error(`${displayPath}: ${err instanceof Error ? err.message : String(err)}`); }
+  return assertValidConfig(parsed);
+}
+
 export function loadRepoConfig(repoDir, configPath = DEFAULT_CONFIG_PATH, gitRef = null, repoPrefix = '') {
   const { absConfig, repoRelConfig, displayPath } = resolveConfigLocation(repoDir, configPath);
   // A config symlink could redirect gate commands outside the reviewed snapshot.
@@ -438,8 +812,14 @@ export function loadRepoConfig(repoDir, configPath = DEFAULT_CONFIG_PATH, gitRef
     const raw = showGitFile(repoDir, repoPrefix, gitRef, repoRelConfig);
     return raw === null ? null : assertValidConfig(JSON.parse(raw));
   }
-  reqCfg(!isSymlink(absConfig), `${displayPath} must not be a symbolic link`);
-  return fs.existsSync(absConfig) ? assertValidConfig(JSON.parse(fs.readFileSync(absConfig, 'utf8'))) : null;
+  let realRepoDir = path.resolve(repoDir);
+  try { realRepoDir = fs.realpathSync(repoDir); } catch {}
+  const canonical = resolveCanonicalPath(absConfig);
+  for (const gitMeta of collectGitMetadataRoots(realRepoDir)) {
+    reqCfg(!isSameOrSubpath(gitMeta, canonical) && !isSameOrSubpath(gitMeta, absConfig),
+      `${displayPath} must not be inside Git metadata (${gitMeta})`);
+  }
+  return loadConfigFileStrict(absConfig, displayPath, { checkAncestors: false });
 }
 
 export function isProtectedPath(filePath, extraPatterns = []) {
@@ -510,6 +890,20 @@ function checkRatchetFile(repoDir, prefix, baseCommit, mode, oldPath, newPath, i
       }
       if (newCi.steps < oldCi.steps) violations.push(`Removed blocking CI job/step in ${label} (${oldCi.steps} -> ${newCi.steps}).`);
       for (const j of oldCi.jobs) if (!newCi.jobs.has(j)) violations.push(`Removed blocking CI job "${j}" in ${label}.`);
+    } else if (GITLAB_CI_FILE_RE.test(normalizeRelPath(oldPath))) {
+      const [oldGl, newGl] = [inspectGitLabCiYaml(oldContent), inspectGitLabCiYaml(target.content)];
+      if (newGl.yamlError) violations.push(`Invalid YAML in GitLab CI workflow ${label}: ${newGl.yamlError}.`);
+      for (const j of oldGl.jobs) {
+        if (!newGl.jobs.has(j)) {
+          violations.push(`Removed blocking GitLab CI job "${j}" in ${label}.`);
+          continue;
+        }
+        const prevSteps = oldGl.jobSteps.get(j) ?? 0;
+        const nextSteps = newGl.jobSteps.get(j) ?? 0;
+        if (nextSteps < prevSteps) {
+          violations.push(`Removed blocking GitLab CI script step in job "${j}" of ${label} (${prevSteps} -> ${nextSteps}).`);
+        }
+      }
     }
   }
 }
@@ -546,35 +940,64 @@ function diffConfigRatchet(baseCfg, currCfg, displayPath, violations) {
   }
 }
 
-function evaluateRatchetInternal(validation, configPath, humanApproved, cachedCfg = null) {
+function evaluateRatchetInternal(validation, configPath, humanApproved, cachedCfg = null, extCtx = null) {
   if (!validation.ok) {
     return { detected: false, human_approval_required: false, human_approved: false, violations: [] };
   }
   const { realRepoDir, repoPrefix, mode, baseCommit, baseRef } = validation;
-  const { absConfig, repoRelConfig, displayPath } = resolveConfigLocation(realRepoDir, configPath);
+  const externalMode = Boolean(extCtx?.externalMode);
+  const loc = externalMode
+    ? { absConfig: extCtx.absConfig, repoRelConfig: null, displayPath: extCtx.displayConfig }
+    : resolveConfigLocation(realRepoDir, configPath ?? DEFAULT_CONFIG_PATH);
+  const { absConfig, repoRelConfig, displayPath } = loc;
   const violations = [];
 
-  const baseRaw = baseCommit && repoRelConfig ? showGitFile(realRepoDir, repoPrefix, baseCommit, repoRelConfig) : null;
-  let baseCfg = null;
-  try { if (baseRaw !== null) baseCfg = assertValidConfig(JSON.parse(baseRaw)); } catch {}
-  if (baseCfg) {
-    const target = repoRelConfig ? readTargetFile(realRepoDir, repoPrefix, mode, repoRelConfig)
+  const extBaselines = [];
+  if (extCtx?.absBaseConfig) {
+    const cfg = loadConfigFileStrict(extCtx.absBaseConfig, extCtx.absBaseConfig, { required: true });
+    extBaselines.push({ cfg, label: `baseline ${extCtx.absBaseConfig}` });
+  }
+  if (extCtx?.baselinePath && extCtx.hadBaseline) {
+    const cfg = loadConfigFileStrict(extCtx.baselinePath, extCtx.baselinePath, { required: true });
+    extBaselines.push({ cfg, label: `baseline ${extCtx.baselinePath}` });
+  }
+
+  const compareAgainstBaseline = (baseCfg, baseLabel) => {
+    const target = repoRelConfig
+      ? readTargetFile(realRepoDir, repoPrefix, mode, repoRelConfig)
       : { symlink: isSymlink(absConfig), exists: fs.existsSync(absConfig) };
     if (target.symlink) violations.push(`Replaced ${displayPath} with a symbolic link.`);
-    else if (!target.exists) violations.push(`Deleted ${displayPath} that existed in ${baseRef}.`);
+    else if (!target.exists) violations.push(`Deleted ${displayPath} that existed in ${baseLabel}.`);
     else {
       let currCfg = cachedCfg?.cfg ?? null;
       if (cachedCfg?.cfgError) violations.push(`Corrupted ${displayPath}: ${cachedCfg.cfgError}`);
       else if (!cachedCfg) {
-        try { currCfg = loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix); }
-        catch (err) { violations.push(`Corrupted ${displayPath}: ${err.message}`); }
+        try {
+          currCfg = externalMode
+            ? loadConfigFileStrict(absConfig, displayPath)
+            : loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix);
+        } catch (err) { violations.push(`Corrupted ${displayPath}: ${err.message}`); }
       }
       if (currCfg) diffConfigRatchet(baseCfg, currCfg, displayPath, violations);
     }
-  } else {
+  };
+
+  const baseRaw = !externalMode && baseCommit && repoRelConfig
+    ? showGitFile(realRepoDir, repoPrefix, baseCommit, repoRelConfig)
+    : null;
+  let gitBaseCfg = null;
+  try { if (baseRaw !== null) gitBaseCfg = assertValidConfig(JSON.parse(baseRaw)); } catch {}
+
+  for (const b of extBaselines) compareAgainstBaseline(b.cfg, b.label);
+  if (gitBaseCfg) compareAgainstBaseline(gitBaseCfg, baseRef);
+  if (extBaselines.length === 0 && !gitBaseCfg) {
     let currCfg = cachedCfg?.cfg ?? null;
     if (!cachedCfg) {
-      try { currCfg = loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix); } catch {}
+      try {
+        currCfg = externalMode
+          ? loadConfigFileStrict(absConfig, displayPath)
+          : loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix);
+      } catch {}
     }
     if (currCfg) {
       diffConfigRatchet({ version: 1, blastRadius: DEFAULT_BLAST_RADIUS }, currCfg, displayPath, violations);
@@ -602,9 +1025,14 @@ function evaluateRatchetInternal(validation, configPath, humanApproved, cachedCf
 }
 
 export function evaluateMonotonicRatchet(
-  repoDir, baseRef = undefined, configPath = DEFAULT_CONFIG_PATH, { mode = 'uncommitted', humanApproved = false } = {}
+  repoDir, baseRef = undefined, configPath = undefined,
+  { mode = 'uncommitted', humanApproved = false, workspaceDir = undefined, baseConfigPath = undefined } = {}
 ) {
-  return evaluateRatchetInternal(validateRepoAndBase(repoDir, baseRef, { mode }), configPath, humanApproved);
+  const validation = validateRepoAndBase(repoDir, baseRef, { mode });
+  const extCtx = validation.ok
+    ? resolveExternalContext({ realRepoDir: validation.realRepoDir, workspaceDir, configPath, baseConfigPath })
+    : null;
+  return evaluateRatchetInternal(validation, configPath, humanApproved, null, extCtx);
 }
 
 function listUntrackedBuffers(repoDir) {
@@ -723,16 +1151,19 @@ const makeReport = (repoDir, mode, overrides = {}) => ({
 });
 
 export function evaluateRepoGate({
-  repoDir = process.cwd(), baseRef = undefined, configPath = DEFAULT_CONFIG_PATH,
+  repoDir = process.cwd(), baseRef = undefined, configPath = undefined,
   mode = 'uncommitted', rework = false, humanApproved = false,
   globalConfigPath = undefined, env = process.env,
+  workspaceDir = undefined, baseConfigPath = undefined,
 } = {}) {
   const validation = validateRepoAndBase(repoDir, baseRef, { mode });
   if (!validation.ok) return makeReport(validation.resolvedDir, mode, { error: validation.error });
 
   const { resolvedDir, realRepoDir, repoPrefix, baseCommit, baseExists } = validation;
   const reasons = [];
+  let extCtx = null;
   try {
+    extCtx = resolveExternalContext({ realRepoDir, workspaceDir, configPath, baseConfigPath });
     if (mode === 'uncommitted') {
       const bad = [];
       const tokens = gitNulTokens(realRepoDir, ['status', '--porcelain', '-uall', '--', '.']);
@@ -747,19 +1178,36 @@ export function evaluateRepoGate({
       }
       if (bad.length > 0) {
         const hint = 'align staged and working-tree state before verification';
-        return makeReport(resolvedDir, mode, { error: `staged_worktree_mismatch: ${hint} (${bad.join(', ')})` });
+        return makeReport(resolvedDir, mode, {
+          ...(extCtx.externalMode ? { workspace_dir: extCtx.absWorkspace } : {}),
+          error: `staged_worktree_mismatch: ${hint} (${bad.join(', ')})`,
+        });
       }
     }
 
     let [cfg, cfgError] = [null, undefined];
-    try { cfg = loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix); }
-    catch (err) { cfgError = err instanceof Error ? err.message : String(err); reasons.push(`gate_config_invalid: ${cfgError}`); }
-    try { resolveReceiptSetting({ repoDir: realRepoDir, configPath, projectCfg: cfg, globalConfigPath, env }); }
-    catch (err) {
-      const ovErr = err instanceof Error ? err.message : String(err);
-      return makeReport(resolvedDir, mode, { error: ovErr });
+    const displayConfig = extCtx.displayConfig;
+    try {
+      cfg = extCtx.externalMode
+        ? loadConfigFileStrict(extCtx.absConfig, displayConfig)
+        : loadRepoConfig(realRepoDir, configPath ?? DEFAULT_CONFIG_PATH, mode === 'branch' ? 'HEAD' : null, repoPrefix);
+    } catch (err) {
+      cfgError = err instanceof Error ? err.message : String(err);
+      reasons.push(`gate_config_invalid: ${cfgError}`);
     }
-    if (cfg?.alwaysRequireReview) reasons.push(`always_require_review: ${configPath} mandates review on every change`);
+    try {
+      resolveReceiptSetting({
+        repoDir: realRepoDir, configPath, projectCfg: cfg, globalConfigPath, env,
+        workspaceDir, extCtx,
+      });
+    } catch (err) {
+      const ovErr = err instanceof Error ? err.message : String(err);
+      return makeReport(resolvedDir, mode, {
+        ...(extCtx.externalMode ? { workspace_dir: extCtx.absWorkspace } : {}),
+        error: ovErr,
+      });
+    }
+    if (cfg?.alwaysRequireReview) reasons.push(`always_require_review: ${displayConfig} mandates review on every change`);
 
     const diffArgsList = getSnapshotDiffArgs(mode, baseCommit);
     const nameStatus = collectUniqueNameStatus(realRepoDir, diffArgsList);
@@ -769,7 +1217,7 @@ export function evaluateRepoGate({
       ...nameStatus.flatMap(e => (e.status === 'R' ? [e.oldPath, e.newPath] : [e.newPath])), ...untracked,
     ])].filter(Boolean);
 
-    const { repoRelConfig } = resolveConfigLocation(realRepoDir, configPath);
+    const repoRelConfig = extCtx.externalMode ? null : resolveConfigLocation(realRepoDir, configPath ?? DEFAULT_CONFIG_PATH).repoRelConfig;
     const extraProt = [...(cfg?.protectedPaths ?? []), ...(repoRelConfig ? [repoRelConfig] : [])];
     const protectedHits = allChanged.filter(f => isProtectedPath(f, extraProt));
     if (protectedHits.length > 0) reasons.push(`protected_paths: ${protectedHits.join(', ')}`);
@@ -798,13 +1246,14 @@ export function evaluateRepoGate({
     if (deletedOrRenamed.length > 0) reasons.push(`blast_radius: deleted or renamed files (${deletedOrRenamed.join(', ')})`);
     if (rework) reasons.push('execution_signal: task ran as a rework/retry loop');
 
-    const gateWeakening = evaluateRatchetInternal(validation, configPath, humanApproved, { cfg, cfgError });
+    const gateWeakening = evaluateRatchetInternal(validation, configPath, humanApproved, { cfg, cfgError }, extCtx);
     for (const v of gateWeakening.violations) reasons.push(`gate_weakening: ${v}`);
     const gateChanges = allChanged.filter(f => isCriticalGateFile(f) || (repoRelConfig !== null && f === repoRelConfig));
     if (!gateWeakening.detected && gateChanges.length > 0) reasons.push(`gate_change: ${gateChanges.join(', ')}`);
 
     const humanApprovalRequired = Boolean(gateWeakening.human_approval_required || gateChanges.length > 0 || cfgError);
     return makeReport(resolvedDir, mode, {
+      ...(extCtx.externalMode ? { workspace_dir: extCtx.absWorkspace } : {}),
       base_ref: baseExists ? validation.baseRef : null, working_tree_hash: computeHashInternal(validation),
       changed_files: allChanged, changed_lines: changedLines,
       review_gate: {
@@ -814,13 +1263,16 @@ export function evaluateRepoGate({
       gate_weakening: gateWeakening,
     });
   } catch (err) {
-    return makeReport(resolvedDir, mode, { error: err instanceof Error ? err.message : String(err) });
+    return makeReport(resolvedDir, mode, {
+      ...(extCtx?.externalMode ? { workspace_dir: extCtx.absWorkspace } : {}),
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 
 const USAGE = `Usage: gate-check.mjs [options]
   --repo <dir> --base <ref> --mode <uncommitted|branch> --branch --config <path>
-  --rework --human-approved --no-fail -h|--help
+  --workspace <dir> --base-config <path> --rework --human-approved --no-fail -h|--help
 `;
 
 function main() {
@@ -828,6 +1280,7 @@ function main() {
   if (!v) return;
   const report = evaluateRepoGate({
     repoDir: v.repo, baseRef: v.base, configPath: v.config,
+    workspaceDir: v.workspace, baseConfigPath: v['base-config'],
     mode: v.mode, rework: v.rework, humanApproved: v['human-approved'],
   });
   console.log(JSON.stringify(report, null, 2));
