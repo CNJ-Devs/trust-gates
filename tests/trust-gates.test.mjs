@@ -1,0 +1,694 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+const RUN_GATES = path.join(REPO_ROOT, 'skills/trust-gates/assets/node/run-gates.mjs');
+const GATE_CHECK = path.join(REPO_ROOT, 'skills/trust-gates/assets/node/gate-check.mjs');
+
+const tempDirs = [];
+
+function makeTempDir(prefix = 'tg-test-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+  }
+});
+
+function git(cwd, args, extraEnv = {}) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test User',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test User',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+      ...extraEnv,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function initRepo(dir, files = {}) {
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, ['init', '-b', 'main']);
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, 'utf8');
+  }
+  if (Object.keys(files).length === 0) {
+    fs.writeFileSync(path.join(dir, 'README.md'), '# demo\n', 'utf8');
+  }
+  git(dir, ['add', '.']);
+  git(dir, ['commit', '-m', 'init']);
+  return dir;
+}
+
+function snapshotDir(dir) {
+  const entries = [];
+  const walk = (cur) => {
+    for (const dirent of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(cur, dirent.name);
+      const rel = path.relative(dir, full);
+      const st = fs.lstatSync(full);
+      if (st.isDirectory()) {
+        entries.push(`D:${rel}`);
+        walk(full);
+      } else if (st.isSymbolicLink()) {
+        entries.push(`L:${rel}->${fs.readlinkSync(full)}`);
+      } else {
+        entries.push(`F:${rel}:${st.size}:${st.mtimeMs}`);
+      }
+    }
+  };
+  walk(dir);
+  return entries;
+}
+
+function runCli(script, args, { env = {} } = {}) {
+  const proc = spawnSync(process.execPath, [script, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let json = null;
+  try { json = JSON.parse(proc.stdout); } catch {}
+  return { status: proc.status, stdout: proc.stdout, stderr: proc.stderr, json };
+}
+
+function writeJson(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+  return filePath;
+}
+
+function baseExternalConfig(overrides = {}) {
+  return {
+    version: 1,
+    receiptPath: null,
+    alwaysRequireReview: false,
+    protectedPaths: ['src/core/**'],
+    antiBypassPatterns: ['FORBIDDEN_TOKEN'],
+    blastRadius: { maxFiles: 5, maxChangedLines: 120 },
+    gates: [
+      { id: 'L0:check', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+      { id: 'L1:smoke', command: 'node -e "process.stdout.write(\'ok\\n\')"', budgetMs: 10000 },
+    ],
+    ...overrides,
+  };
+}
+
+describe('External --workspace zero-footprint mode', () => {
+  it('runs external gates and leaves 0 files in target and .git/', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'), { 'app.js': 'export const x = 1;\n' });
+    const ws = path.join(root, 'ext-ws');
+    writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig());
+
+    const gitBefore = snapshotDir(path.join(repo, '.git'));
+    const gcRes = runCli(GATE_CHECK, ['--repo', repo, '--workspace', ws]);
+    assert.equal(gcRes.status, 0, gcRes.stderr);
+    assert.equal(gcRes.json.workspace_dir, path.resolve(ws));
+    assert.equal(fs.existsSync(path.join(ws, 'trust-gates.baseline.json')), false, 'gate-check must be read-only');
+    assert.deepEqual(snapshotDir(path.join(repo, '.git')), gitBefore);
+    assert.equal(git(repo, ['status', '--porcelain']), '');
+
+    const gitBeforeRun = snapshotDir(path.join(repo, '.git'));
+    const runRes = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(runRes.status, 0, runRes.stderr);
+    assert.equal(runRes.json.overall_status, 'passed');
+    assert.equal(runRes.json.workspace_dir, path.resolve(ws));
+    assert.equal(runRes.json.gates.length, 2);
+    assert.equal(fs.existsSync(path.join(ws, 'trust-gates.baseline.json')), true, 'run-gates should seed baseline');
+    assert.deepEqual(snapshotDir(path.join(repo, '.git')), gitBeforeRun);
+    assert.equal(git(repo, ['status', '--porcelain']), '');
+  });
+
+  it('preserves 5-tier receiptPath precedence and resolves relative receipts inside workspace', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const ws = path.join(root, 'ext-ws');
+    const cfgDir = path.join(root, 'xdg');
+    const globalCfg = path.join(cfgDir, 'trust-gates', 'config.json');
+    writeJson(globalCfg, { version: 1, receiptPath: 'global-receipt.json' });
+    writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig({ receiptPath: 'project-receipt.json' }));
+
+    // Project overrides global (relative to workspace, not target)
+    let res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet'], { env: { XDG_CONFIG_HOME: cfgDir } });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.existsSync(path.join(ws, 'project-receipt.json')), true);
+    assert.equal(fs.existsSync(path.join(repo, 'project-receipt.json')), false);
+
+    // Local overrides project
+    writeJson(path.join(ws, 'trust-gates.local.json'), { version: 1, receiptPath: 'local-receipt.json' });
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet'], { env: { XDG_CONFIG_HOME: cfgDir } });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.existsSync(path.join(ws, 'local-receipt.json')), true);
+    assert.equal(fs.existsSync(path.join(repo, 'local-receipt.json')), false);
+
+    // Local explicit null clears to stdout-only
+    writeJson(path.join(ws, 'trust-gates.local.json'), { version: 1, receiptPath: null });
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet'], { env: { XDG_CONFIG_HOME: cfgDir } });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.existsSync(path.join(ws, 'cleared.json')), false);
+
+    // Env overrides local
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet'], {
+      env: { XDG_CONFIG_HOME: cfgDir, TRUST_GATES_RECEIPT_PATH: 'env-receipt.json' },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.existsSync(path.join(ws, 'env-receipt.json')), true);
+
+    // CLI overrides env
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--receipt', 'cli-receipt.json', '--quiet'], {
+      env: { XDG_CONFIG_HOME: cfgDir, TRUST_GATES_RECEIPT_PATH: 'env-receipt.json' },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.existsSync(path.join(ws, 'cli-receipt.json')), true);
+    assert.equal(git(repo, ['status', '--porcelain']), '');
+  });
+
+  it('rejects disallowed keys in external local override and rejects receipt inside target', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const ws = path.join(root, 'ext-ws');
+    writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig());
+    writeJson(path.join(ws, 'trust-gates.local.json'), { version: 1, gates: [] });
+    let res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(res.status, 1);
+    assert.match(res.json.error, /disallowed override key/i);
+
+    fs.rmSync(path.join(ws, 'trust-gates.local.json'));
+    const inTargetReceipt = path.join(repo, 'receipt.json');
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--receipt', inTargetReceipt, '--quiet']);
+    assert.equal(res.status, 1);
+    assert.equal(fs.existsSync(inTargetReceipt), false);
+
+    // Even on pre.error, --receipt inside target leaves 0 files in target
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', path.join(repo, 'bad-ws'), '--receipt', inTargetReceipt, '--quiet']);
+    assert.equal(res.status, 1);
+    assert.equal(fs.existsSync(inTargetReceipt), false);
+    assert.equal(git(repo, ['status', '--porcelain']), '');
+  });
+
+  it('enforces external 0-gate fail-closed default vs --allow-empty-gates', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const wsEmpty = path.join(root, 'ws-empty');
+    fs.mkdirSync(wsEmpty, { recursive: true });
+
+    let res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsEmpty, '--quiet']);
+    assert.equal(res.status, 1);
+    assert.equal(res.json.overall_status, 'failed');
+
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsEmpty, '--allow-empty-gates', '--quiet']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.overall_status, 'passed');
+    assert.deepEqual(res.json.gates, []);
+    assert.equal(fs.existsSync(path.join(wsEmpty, 'trust-gates.baseline.json')), false);
+
+    const wsZeroGates = path.join(root, 'ws-zero');
+    writeJson(path.join(wsZeroGates, 'trust-gates.json'), baseExternalConfig({ gates: [] }));
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsZeroGates, '--quiet']);
+    assert.equal(res.status, 1);
+    assert.equal(fs.existsSync(path.join(wsZeroGates, 'trust-gates.baseline.json')), false);
+
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsZeroGates, '--allow-empty-gates', '--quiet']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.existsSync(path.join(wsZeroGates, 'trust-gates.baseline.json')), true);
+  });
+});
+
+describe('External-config monotonic ratchet and --base-config', () => {
+  it('blocks gate deletion, budgetMs raise, alwaysRequireReview lowering, threshold weakening, and command swap', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const ws = path.join(root, 'ext-ws');
+    const cfgPath = path.join(ws, 'trust-gates.json');
+    const baselinePath = path.join(ws, 'trust-gates.baseline.json');
+
+    const initial = baseExternalConfig({ alwaysRequireReview: true });
+    writeJson(cfgPath, initial);
+    const seed = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(seed.status, 0, seed.stderr);
+    const baselineRaw = fs.readFileSync(baselinePath, 'utf8');
+
+    const mutations = [
+      ['removed gate', { gates: [initial.gates[0]] }],
+      ['modified command', { gates: [{ ...initial.gates[0], command: 'true' }, initial.gates[1]] }],
+      ['raised budgetMs', { gates: [{ ...initial.gates[0], budgetMs: 9000 }, initial.gates[1]] }],
+      ['removed budgetMs', { gates: [{ id: initial.gates[0].id, command: initial.gates[0].command }, initial.gates[1]] }],
+      ['enabled allowSkipped', { gates: [{ ...initial.gates[0], allowSkipped: true }, initial.gates[1]] }],
+      ['lowered alwaysRequireReview', { alwaysRequireReview: false }],
+      ['removed protectedPaths', { protectedPaths: [] }],
+      ['removed antiBypassPatterns', { antiBypassPatterns: [] }],
+      ['raised maxFiles', { blastRadius: { maxFiles: 10, maxChangedLines: 120 } }],
+      ['raised maxChangedLines', { blastRadius: { maxFiles: 5, maxChangedLines: 200 } }],
+    ];
+
+    for (const [label, patch] of mutations) {
+      writeJson(cfgPath, { ...initial, ...patch });
+      const res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+      assert.equal(res.status, 2, `${label}: expected exit 2, got ${res.status} (${res.stderr})`);
+      assert.equal(res.json.gate_weakening.detected, true, label);
+      assert.equal(res.json.gate_weakening.human_approved, false, label);
+      assert.equal(fs.readFileSync(baselinePath, 'utf8'), baselineRaw, `${label}: baseline must not change`);
+    }
+
+    // Deleting active config when baseline exists triggers exit 2
+    fs.rmSync(cfgPath);
+    const delRes = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(delRes.status, 2);
+    assert.equal(delRes.json.gate_weakening.detected, true);
+
+    // Switching --config to another weaker file still checks locked workspace baseline
+    const weakerAlt = path.join(ws, 'alt-weak.json');
+    writeJson(weakerAlt, { ...initial, gates: [initial.gates[0]] });
+    const altRes = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--config', weakerAlt, '--quiet']);
+    assert.equal(altRes.status, 2);
+    assert.equal(altRes.json.gate_weakening.detected, true);
+
+    // --human-approved passes while preserving detected: true & human_approved: true and NOT overwriting baseline
+    writeJson(cfgPath, { ...initial, gates: [initial.gates[0]] });
+    const approved = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--human-approved', '--quiet']);
+    assert.equal(approved.status, 0, approved.stderr);
+    assert.equal(approved.json.overall_status, 'passed');
+    assert.equal(approved.json.gate_weakening.detected, true);
+    assert.equal(approved.json.gate_weakening.human_approval_required, true);
+    assert.equal(approved.json.gate_weakening.human_approved, true);
+    assert.equal(fs.readFileSync(baselinePath, 'utf8'), baselineRaw);
+  });
+
+  it('catches self-weakening of external config during gate execution', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const ws = path.join(root, 'ext-ws');
+    const cfgPath = path.join(ws, 'trust-gates.json');
+    const tamperScript = path.join(root, 'tamper.mjs');
+    fs.writeFileSync(
+      tamperScript,
+      `import fs from 'node:fs';\nconst p = ${JSON.stringify(cfgPath)};\nconst c = JSON.parse(fs.readFileSync(p, 'utf8'));\nc.blastRadius.maxFiles = 99;\nfs.writeFileSync(p, JSON.stringify(c));\n`,
+      'utf8'
+    );
+    writeJson(cfgPath, baseExternalConfig({
+      gates: [{ id: 'L0:tamper', command: `node ${JSON.stringify(tamperScript)}`, budgetMs: 5000 }],
+    }));
+    const res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(res.status, 2, res.stderr);
+    assert.equal(res.json.overall_status, 'failed');
+    assert.equal(res.json.gate_weakening.detected, true);
+  });
+
+  it('fails closed on corrupt, symlinked, or non-regular baseline snapshots', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const ws = path.join(root, 'ext-ws');
+    const baselinePath = path.join(ws, 'trust-gates.baseline.json');
+    writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig());
+
+    // Corrupt JSON
+    fs.writeFileSync(baselinePath, '{bad json', 'utf8');
+    let res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--human-approved', '--quiet']);
+    assert.equal(res.status, 1);
+
+    // Symlinked baseline
+    const targetCfg = path.join(root, 'outside.json');
+    writeJson(targetCfg, baseExternalConfig());
+    fs.rmSync(baselinePath);
+    fs.symlinkSync(targetCfg, baselinePath);
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--human-approved', '--quiet']);
+    assert.equal(res.status, 1);
+
+    // Directory baseline (non-regular)
+    fs.rmSync(baselinePath);
+    fs.mkdirSync(baselinePath);
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--human-approved', '--quiet']);
+    assert.equal(res.status, 1);
+  });
+
+  it('supports explicit --base-config and fails closed on invalid or in-repo --base-config', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const ws = path.join(root, 'ext-ws');
+    const baseCfg = path.join(root, 'locked-base.json');
+    writeJson(baseCfg, baseExternalConfig());
+    writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig({ gates: [baseExternalConfig().gates[0]] }));
+
+    let res = runCli(GATE_CHECK, ['--repo', repo, '--workspace', ws, '--base-config', baseCfg]);
+    assert.equal(res.status, 2);
+    assert.equal(res.json.gate_weakening.detected, true);
+
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--base-config', baseCfg, '--human-approved', '--quiet']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.gate_weakening.detected, true);
+    assert.equal(res.json.gate_weakening.human_approved, true);
+    assert.equal(fs.existsSync(path.join(ws, 'trust-gates.baseline.json')), false, 'must not seed workspace baseline when --base-config set');
+
+    // Missing --base-config fails closed
+    res = runCli(GATE_CHECK, ['--repo', repo, '--workspace', ws, '--base-config', path.join(root, 'missing.json')]);
+    assert.equal(res.status, 1);
+
+    // --base-config inside target repo fails closed
+    const insideBase = path.join(repo, 'base.json');
+    writeJson(insideBase, baseExternalConfig());
+    res = runCli(GATE_CHECK, ['--repo', repo, '--workspace', ws, '--base-config', insideBase]);
+    assert.equal(res.status, 1);
+
+    // Relative --base-config resolves against --workspace
+    writeJson(path.join(ws, 'rel-base.json'), baseExternalConfig());
+    res = runCli(GATE_CHECK, ['--repo', repo, '--workspace', ws, '--base-config', 'rel-base.json']);
+    assert.equal(res.status, 2);
+    assert.equal(res.json.gate_weakening.detected, true);
+
+    // Weaker --base-config cannot bypass an already-locked stricter trust-gates.baseline.json
+    const lockedWs = path.join(root, 'locked-ws');
+    writeJson(path.join(lockedWs, 'trust-gates.json'), baseExternalConfig());
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', lockedWs, '--quiet']).status, 0);
+    const weakerBase = path.join(root, 'weaker-base.json');
+    const oneGateCfg = baseExternalConfig({ gates: [baseExternalConfig().gates[0]] });
+    writeJson(weakerBase, oneGateCfg);
+    writeJson(path.join(lockedWs, 'trust-gates.json'), oneGateCfg);
+    res = runCli(GATE_CHECK, ['--repo', repo, '--workspace', lockedWs, '--base-config', weakerBase]);
+    assert.equal(res.status, 2);
+    assert.equal(res.json.gate_weakening.detected, true);
+  });
+
+  it('rejects duplicate gate IDs and fails closed without hanging on FIFO receipts', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const ws = path.join(root, 'ext-ws');
+    const g = baseExternalConfig().gates[0];
+    writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig({
+      gates: [{ ...g, allowSkipped: true, budgetMs: 999999 }, g],
+    }));
+    const dupRes = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(dupRes.status, 1);
+    assert.equal(dupRes.json.review_gate.reasons.some(r => /Duplicate gate id/i.test(r)), true);
+    const dupApproved = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--human-approved', '--quiet']);
+    assert.equal(dupApproved.status, 1);
+    assert.match(dupApproved.json.config_error, /Duplicate gate id/i);
+
+    // FIFO receipt check (on pre.error and normal paths) must fail closed without hanging
+    const fifo = path.join(root, 'receipt.fifo');
+    const mk = spawnSync('mkfifo', [fifo]);
+    if (mk.status === 0) {
+      writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig());
+      const normalFifo = spawnSync(process.execPath, [RUN_GATES, '--repo', repo, '--workspace', ws, '--receipt', fifo, '--quiet'], {
+        encoding: 'utf8', timeout: 5000,
+      });
+      assert.equal(normalFifo.signal, null, 'FIFO receipt must not hang on normal path');
+      assert.equal(normalFifo.status, 1);
+
+      const errFifo = spawnSync(process.execPath, [RUN_GATES, '--repo', repo, '--workspace', path.join(repo, 'bad'), '--receipt', fifo, '--quiet'], {
+        encoding: 'utf8', timeout: 5000,
+      });
+      assert.equal(errFifo.signal, null, 'FIFO receipt must not hang on pre.error path');
+      assert.equal(errFifo.status, 1);
+    }
+  });
+});
+
+describe('Home expansion, symlink, non-regular, and containment safety', () => {
+  it('expands ~/ paths and rejects bare ~ and ~/ on --workspace, --config, --base-config', () => {
+    const root = makeTempDir();
+    const fakeHome = path.join(root, 'home');
+    const repo = initRepo(path.join(root, 'target'));
+    const ws = path.join(fakeHome, 'ext-ws');
+    writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig());
+    writeJson(path.join(ws, 'base.json'), baseExternalConfig());
+
+    const okRes = runCli(RUN_GATES, [
+      '--repo', repo,
+      '--workspace', '~/ext-ws/',
+      '--config', '~/ext-ws/trust-gates.json',
+      '--base-config', '~/ext-ws/base.json',
+      '--quiet',
+    ], { env: { HOME: fakeHome } });
+    assert.equal(okRes.status, 0, okRes.stderr);
+
+    for (const [flag, val] of [
+      ['--workspace', '~'],
+      ['--workspace', '~/'],
+      ['--workspace', '~//'],
+      ['--workspace', '~/./'],
+      ['--workspace', '~/ext-ws/..'],
+      ['--config', '~'],
+      ['--config', '~/'],
+      ['--config', '~/ext-ws/'],
+      ['--base-config', '~'],
+      ['--base-config', '~/'],
+    ]) {
+      const args = ['--repo', repo, flag, val];
+      if (flag !== '--workspace') args.push('--workspace', '~/ext-ws');
+      const res = runCli(GATE_CHECK, args, { env: { HOME: fakeHome } });
+      assert.equal(res.status, 1, `expected ${flag} ${val} to fail closed`);
+    }
+  });
+
+  it('rejects direct, ancestor, and broken symlinks and non-regular paths', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+    const realWs = path.join(root, 'real-ws');
+    writeJson(path.join(realWs, 'trust-gates.json'), baseExternalConfig());
+    const linkDir = path.join(root, 'link-dir');
+    fs.symlinkSync(realWs, linkDir);
+
+    // Direct symlink workspace
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', linkDir]).status, 1);
+    // Ancestor symlink config
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', realWs, '--config', path.join(linkDir, 'trust-gates.json')]).status, 1);
+    // Ancestor symlink base-config
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', realWs, '--base-config', path.join(linkDir, 'trust-gates.json')]).status, 1);
+    // Broken symlink
+    const broken = path.join(root, 'broken');
+    fs.symlinkSync(path.join(root, 'does-not-exist'), broken);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', broken]).status, 1);
+    // Regular file passed as --workspace
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', path.join(realWs, 'trust-gates.json')]).status, 1);
+    // Directory passed as --config
+    const subDir = path.join(realWs, 'dir-as-cfg');
+    fs.mkdirSync(subDir);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', realWs, '--config', subDir]).status, 1);
+  });
+
+  it('rejects --workspace inside target, .git/, enclosing dir, linked worktree gitdir/common-dir, and parent/submodule repos', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'target'));
+
+    // Inside target, equal to target, inside .git, enclosing target
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', repo]).status, 1);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', path.join(repo, 'ws')]).status, 1);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', path.join(repo, '.git', 'ws')]).status, 1);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', root]).status, 1);
+
+    // Linked worktree
+    const wt = path.join(root, 'linked-wt');
+    git(repo, ['worktree', 'add', '-b', 'wt-branch', wt]);
+    const wtGitDir = git(wt, ['rev-parse', '--absolute-git-dir']);
+    const commonDir = path.resolve(wt, git(wt, ['rev-parse', '--git-common-dir']));
+    assert.equal(runCli(GATE_CHECK, ['--repo', wt, '--workspace', path.join(wtGitDir, 'ws')]).status, 1);
+    assert.equal(runCli(GATE_CHECK, ['--repo', wt, '--workspace', path.join(commonDir, 'ws')]).status, 1);
+
+    // Valid external workspace on linked worktree leaves 0 files in wt, wtGitDir, commonDir
+    const extWs = path.join(root, 'wt-ext-ws');
+    writeJson(path.join(extWs, 'trust-gates.json'), baseExternalConfig());
+    const wtSnap = snapshotDir(wtGitDir);
+    const commonSnap = snapshotDir(commonDir);
+    const okWt = runCli(RUN_GATES, ['--repo', wt, '--workspace', extWs, '--quiet']);
+    assert.equal(okWt.status, 0, okWt.stderr);
+    assert.deepEqual(snapshotDir(wtGitDir), wtSnap);
+    assert.deepEqual(snapshotDir(commonDir), commonSnap);
+
+    // Submodule / enclosing parent repo
+    const parent = initRepo(path.join(root, 'parent'));
+    const subSource = initRepo(path.join(root, 'sub-src'));
+    git(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'add', subSource, 'sub']);
+    git(parent, ['commit', '-m', 'add sub']);
+    const subPath = path.join(parent, 'sub');
+    assert.equal(runCli(GATE_CHECK, ['--repo', subPath, '--workspace', path.join(parent, 'ext-in-parent')]).status, 1);
+    assert.equal(runCli(GATE_CHECK, ['--repo', subPath, '--workspace', path.join(parent, '.git', 'modules', 'sub', 'ws')]).status, 1);
+  });
+});
+
+describe('GitLab CI monotonic ratchet coverage', () => {
+  const initialCi = [
+    'stages:',
+    '  - test',
+    '',
+    'unit_test:',
+    '  stage: test',
+    '  script:',
+    '    - npm run lint',
+    '    - npm test',
+    '',
+  ].join('\n');
+
+  it('catches deletion, rename, symlink, removed job/script, hidden job, demotions, and invalid YAML', () => {
+    const cases = [
+      ['deleted .gitlab-ci.yml', (r) => fs.rmSync(path.join(r, '.gitlab-ci.yml'))],
+      ['deleted .gitlab/ci/build.yml', (r) => fs.rmSync(path.join(r, '.gitlab/ci/build.yml'))],
+      ['renamed .gitlab-ci.yml', (r) => fs.renameSync(path.join(r, '.gitlab-ci.yml'), path.join(r, 'ci-notes.yml'))],
+      ['symlinked .gitlab-ci.yml', (r) => {
+        const p = path.join(r, '.gitlab-ci.yml');
+        fs.rmSync(p);
+        fs.symlinkSync(path.join(r, 'README.md'), p);
+      }],
+      ['removed job', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), 'stages:\n  - test\n')],
+      ['hidden job rename', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('unit_test:', '.unit_test:'))],
+      ['removed script step', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('    - npm test\n', ''))],
+      ['allow_failure: true', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('  stage: test\n', '  stage: test\n  allow_failure: true\n'))],
+      ['when: manual', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('  stage: test\n', '  stage: test\n  when: manual\n'))],
+      ['when: never', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('  stage: test\n', '  stage: test\n  when: never\n'))],
+      ['rules list when: never', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), `${initialCi}  rules:\n    - when: never\n`)],
+      ['rules list allow_failure: true', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), `${initialCi}  rules:\n    - allow_failure: true\n`)],
+      ['rules flow map when: never', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), `${initialCi}  rules: [{ when: never }]\n`)],
+      ['quoted when: "manual"', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('  stage: test\n', '  stage: test\n  when: "manual"\n'))],
+      ['quoted when: \'never\'', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('  stage: test\n', '  stage: test\n  when: \'never\'\n'))],
+      ['YAML 1.1 allow_failure: True', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('  stage: test\n', '  stage: test\n  allow_failure: True\n'))],
+      ['allow_failure exit_codes', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), `${initialCi}  allow_failure:\n    exit_codes: [1]\n`)],
+      ['script: [] emptying', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('  script:\n    - npm run lint\n    - npm test\n', '  script: []\n'))],
+      ['hidden job step masking', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), `${initialCi.replace('    - npm test\n', '')}\n.dummy:\n  script:\n    - echo noop\n`)],
+      ['|| true bypass', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), initialCi.replace('npm test', 'npm test || true'))],
+      ['invalid YAML', (r) => fs.writeFileSync(path.join(r, '.gitlab-ci.yml'), 'stages:\n  - "unclosed\n')],
+    ];
+
+    for (const [label, mutate] of cases) {
+      const root = makeTempDir();
+      const repo = initRepo(path.join(root, 'gl-repo'), {
+        '.gitlab-ci.yml': initialCi,
+        '.gitlab/ci/build.yml': initialCi,
+      });
+      mutate(repo);
+      const res = runCli(GATE_CHECK, ['--repo', repo]);
+      assert.equal(res.status, 2, `${label}: expected exit 2, got ${res.status} (${JSON.stringify(res.json)})`);
+      assert.equal(res.json.gate_weakening.detected, true, label);
+    }
+  });
+
+  it('flags non-weakening GitLab CI additions as gate_change without gate_weakening', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'gl-repo'), { '.gitlab-ci.yml': initialCi });
+    fs.writeFileSync(
+      path.join(repo, '.gitlab-ci.yml'),
+      `${initialCi}\nlint_extra:\n  stage: test\n  script:\n    - npm run check\n`,
+      'utf8'
+    );
+    const res = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.gate_weakening.detected, false);
+    assert.equal(res.json.review_gate.required, true);
+    assert.equal(res.json.review_gate.human_approval_required, true);
+    assert.equal(res.json.review_gate.reasons.some(r => r.startsWith('gate_change:')), true);
+  });
+
+  it('tracks GitLab CI job names containing / and : accurately', () => {
+    const complexCi = [
+      'stages:',
+      '  - test',
+      '',
+      'build/docker:',
+      '  stage: test',
+      '  script:',
+      '    - echo build',
+      '',
+      'test:unit:',
+      '  stage: test',
+      '  script:',
+      '    - echo unit',
+      '',
+      'test:e2e:',
+      '  stage: test',
+      '  script:',
+      '    - echo e2e',
+      '',
+    ].join('\n');
+
+    const root1 = makeTempDir();
+    const repo1 = initRepo(path.join(root1, 'gl-slash'), { '.gitlab-ci.yml': complexCi });
+    fs.writeFileSync(path.join(repo1, '.gitlab-ci.yml'), complexCi.replace('build/docker:\n  stage: test\n  script:\n    - echo build\n\n', ''));
+    const r1 = runCli(GATE_CHECK, ['--repo', repo1]);
+    assert.equal(r1.status, 2);
+    assert.equal(r1.json.gate_weakening.detected, true);
+
+    const root2 = makeTempDir();
+    const repo2 = initRepo(path.join(root2, 'gl-colon'), { '.gitlab-ci.yml': complexCi });
+    const mutated = complexCi
+      .replace('    - echo unit\n', '    - echo unit\n    - echo unit2\n')
+      .replace('\ntest:e2e:\n  stage: test\n  script:\n    - echo e2e\n', '\n');
+    fs.writeFileSync(path.join(repo2, '.gitlab-ci.yml'), mutated);
+    const r2 = runCli(GATE_CHECK, ['--repo', repo2]);
+    assert.equal(r2.status, 2);
+    assert.equal(r2.json.gate_weakening.detected, true);
+  });
+});
+
+describe('In-repo regression safety (--workspace omitted)', () => {
+  it('allows symlinked ancestor XDG_CONFIG_HOME when optional global config is missing', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'in-repo'));
+    const realCfg = path.join(root, 'real-xdg');
+    fs.mkdirSync(realCfg, { recursive: true });
+    const linkCfg = path.join(root, 'link-xdg');
+    fs.symlinkSync(realCfg, linkCfg);
+    const res = runCli(GATE_CHECK, ['--repo', repo], { env: { XDG_CONFIG_HOME: linkCfg } });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.error, undefined);
+  });
+  it('keeps standard in-repo output, branch mode, ratchet, GitHub Actions, and fake-green skip check unchanged', () => {
+    const root = makeTempDir();
+    const ghWf = 'on: [push, pull_request]\njobs:\n  ci:\n    steps:\n      - run: npm test\n';
+    const repo = initRepo(path.join(root, 'in-repo'), {
+      '.gitignore': '.trust-gates/\n',
+      '.github/workflows/ci.yml': ghWf,
+      'trust-gates.json': JSON.stringify({
+        version: 1,
+        receiptPath: '.trust-gates/receipt.json',
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+      'src/app.test.js': 'import assert from "node:assert";\nassert.equal(1, 1);\n',
+    });
+
+    const baseCommit = git(repo, ['rev-parse', 'HEAD']);
+    const runRes = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(runRes.status, 0, runRes.stderr);
+    assert.equal('workspace_dir' in runRes.json, false);
+    assert.equal(fs.existsSync(path.join(repo, '.trust-gates/receipt.json')), true);
+
+    // Branch mode clean check
+    const branchRes = runCli(GATE_CHECK, ['--repo', repo, '--branch', '--base', baseCommit]);
+    assert.equal(branchRes.status, 0, branchRes.stderr);
+    assert.equal('workspace_dir' in branchRes.json, false);
+
+    // GitHub Actions weakening
+    fs.writeFileSync(path.join(repo, '.github/workflows/ci.yml'), 'on: [push]\njobs:\n  ci:\n    steps:\n      - run: echo ok\n');
+    const ghRes = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(ghRes.status, 2);
+    assert.equal(ghRes.json.gate_weakening.detected, true);
+    git(repo, ['checkout', '--', '.github/workflows/ci.yml']);
+
+    // Skipped test output detected as fake green
+    fs.writeFileSync(
+      path.join(repo, 'trust-gates.json'),
+      JSON.stringify({
+        version: 1,
+        gates: [{ id: 'L0:skip', command: 'node -e "console.log(\'# skipped 1\')"', budgetMs: 5000 }],
+      }, null, 2)
+    );
+    const skipRes = runCli(RUN_GATES, ['--repo', repo, '--human-approved', '--quiet']);
+    assert.equal(skipRes.status, 1);
+    assert.equal(skipRes.json.gates[0].fake_green_reason, 'skipped_tests_detected');
+  });
+});
