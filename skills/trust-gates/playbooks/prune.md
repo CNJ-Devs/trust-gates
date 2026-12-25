@@ -8,11 +8,11 @@ Trigger when `over_budget_gates` / `prune_recommended` fires, any check flakes, 
 
 ## Step 1: Fix or Quarantine Flaky Gates
 
-Diagnose root causes immediately (shared ports, races, wall-clock `sleep`, external network calls, stale caches). Modifying a gate script to fix determinism requires explicit human authorization (`gate_change`). Demoting a blocking check also requires authorization and records `gate_weakening.detected = true` even after approval. See [gate rules §3, item 4](../references/gate-rules.md#3-monotonic-ratchet--gate-change-authorization).
+Diagnose root causes immediately (shared ports, races, wall-clock `sleep`, external network calls, stale caches). Modifying a gate script to fix determinism requires explicit human authorization (`gate_change`). Demoting a blocking check also requires authorization and records `gate_weakening.detected = true` even after approval. See [gate rules §2, item 4](../references/gate-rules.md#2-monotonic-ratchet--gate-change-authorization).
 
 ## Step 2: Fault-Matrix Ablation & Structural Slimming
 
-Never prune just because green code passes without a gate — test candidates against **5-10 representative fault fixtures** (past regressions, broken contracts/ports, `:latest` tags, synthetic bypasses) measuring `duration_ms`, `unique_faults_caught` (faults caught *only* by that gate, not other faster gates), and `false_positive_rate` (spurious failures across recent runs):
+Never prune just because green code passes without a gate — test candidates against **5-10 representative fault fixtures** (past regressions, broken contracts/ports, synthetic bypasses) measuring `duration_ms`, `unique_faults_caught` (faults caught *only* by that gate, not other faster gates), and `false_positive_rate` (spurious failures across recent runs):
 - **`unique_faults_caught == 0` and slow**: Delete or demote (already caught faster elsewhere).
 - **`unique_faults_caught > 0` and slow**: Shift left into a fast L0 static/contract check.
 - **High `unique_faults_caught`, fast, zero flake**: Keep and protect.

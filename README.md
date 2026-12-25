@@ -1,16 +1,17 @@
 # trust-gates
 
-An agent skill for setting up, verifying, hardening, and pruning engineering gates in any repository.
+An agent skill for deterministic outcome verification gates in AI coding workflows — keeping existing invariants from regressing, locking tests and CI against silent weakening, and preventing verification bloat.
 
 Inspired by [@poteto](https://x.com/poteto).
 
 ## What it does
 
-- **Bootstrap gates** — Define 3–5 core invariants (main path, backward compatibility, security boundaries, rollback) and scaffold fast, repo-native verification and diff-gate scripts using your project's own tooling.
-- **Verify changes** — Run repo gates, check deterministic `git diff` triggers (protected paths, new files, skip/bypass patterns, blast radius), enforce a monotonic ratchet so tests and budgets cannot be quietly weakened, and emit a working-tree-bound receipt.
-- **Harden after failures** — Turn real bugs and regressions into the lowest-layer gate possible and verify each new check catches the fault before committing.
-- **Prune bloat** — Track per-gate latency budgets, quarantine flaky checks, and run reverse ablation against a fault matrix so slow redundant checks can be removed safely.
-- **Check rollback readiness** — Classify changes by reversibility (stateless, stateful expand-and-contract, or irreversible) before merging.
+- **Bootstrap gates** — Define core invariants and set up fast, repo-native L0/L1 verification gates using your project's own tooling (in-repo or zero-footprint external workspace).
+- **Verify changes** — Run declared checks with latency budgets, fail closed on skipped-test fake greens, enforce a monotonic ratchet against test/CI/gate weakening, require explicit authorization for intentional gate changes, and emit a working-tree-bound receipt.
+- **Harden after failures** — Turn real bugs and regressions into minimal permanent gates proven red-to-green against the target fault.
+- **Prune bloat** — Track per-gate latency budgets, fix flaky checks, and run reverse ablation against a fault matrix so slow redundant checks can be removed safely.
+
+Code/PR review orchestration, risk tiering, and recovery governance belong to separate workflows rather than `trust-gates`.
 
 ## Install
 
@@ -33,7 +34,6 @@ Ask your agent directly:
 - *"Verify my uncommitted changes with trust-gates before I commit."*
 - *"Turn this bug into a permanent gate and prove it fails without the fix."*
 - *"Our checks are getting slow — audit and prune redundant gates with trust-gates."*
-- *"Check rollback readiness for this migration."*
 
 ## License
 

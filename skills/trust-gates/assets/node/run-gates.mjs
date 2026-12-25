@@ -50,7 +50,7 @@ function seedExternalBaseline(extCtx, realRepoDir, cfg) {
 
 function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false, { externalMode = false, realRepoDir = null } = {}) {
   const receipt = {
-    schema: 'trust-gates/receipt/v1', overall_status: 'failed', verified_at: new Date().toISOString(),
+    schema: 'trust-gates/receipt/v2', overall_status: 'failed', verified_at: new Date().toISOString(),
     node_version: process.version, repo_dir: resolvedDir, over_budget_gates: [],
     prune_recommended: false, gate_proposals: [], gates: [], ...fields,
   };
@@ -111,12 +111,12 @@ function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false, {
 
 export function runTrustGates({
   repoDir = process.cwd(), baseRef = undefined, configPath = undefined, mode = 'uncommitted',
-  rework = false, humanApproved = false, receiptPath = undefined, allowEmptyGates = false, streamLogsToStderr = true,
+  humanApproved = false, receiptPath = undefined, allowEmptyGates = false, streamLogsToStderr = true,
   globalConfigPath = undefined, env = process.env, workspaceDir = undefined, baseConfigPath = undefined,
 } = {}) {
   const emitErr = msg => streamLogsToStderr && process.stderr.write(`${msg}\n`);
   const pre = evaluateRepoGate({
-    repoDir, baseRef, configPath, mode, rework, humanApproved, globalConfigPath, env,
+    repoDir, baseRef, configPath, mode, humanApproved, globalConfigPath, env,
     workspaceDir, baseConfigPath,
   });
   let effectiveReceipt = null;
@@ -127,7 +127,7 @@ export function runTrustGates({
     emitErr(msg);
     return finalizeReceipt(outPath, pre.repo_dir, {
       ...wsField, mode, base_ref: null, working_tree_hash: null,
-      review_gate: pre.review_gate, gate_weakening: pre.gate_weakening, ...extra,
+      gate_change: pre.gate_change, gate_weakening: pre.gate_weakening, ...extra,
     }, streamLogsToStderr, { externalMode, realRepoDir: cachedRealRepoDir });
   };
   if (pre.error) {
@@ -188,10 +188,11 @@ export function runTrustGates({
     const msg = err instanceof Error ? err.message : String(err);
     return abort(`[trust-gates] Config error: ${msg}`, { error: msg }, null);
   }
-  if ((pre.gate_weakening.detected || pre.review_gate.human_approval_required) && !humanApproved) {
+  if ((pre.gate_weakening.detected || pre.gate_change.human_approval_required) && !humanApproved) {
     const blocked_reason = `gate_${pre.gate_weakening.detected ? 'weakening' : 'change'} detected without explicit human authorization (--human-approved)`;
     return abort(`[trust-gates] Blocked before executing gates: ${blocked_reason}`, {
       base_ref: pre.base_ref, working_tree_hash: pre.working_tree_hash, blocked_reason,
+      ...(pre.config_error ? { config_error: pre.config_error } : {}),
     });
   }
 
@@ -256,24 +257,24 @@ export function runTrustGates({
 
   // A gate can modify its own checks while running. Verify the final tree before issuing the receipt.
   const post = evaluateRepoGate({
-    repoDir: resolvedDir, baseRef, configPath, mode, rework, humanApproved, globalConfigPath, env,
+    repoDir: resolvedDir, baseRef, configPath, mode, humanApproved, globalConfigPath, env,
     workspaceDir, baseConfigPath,
   });
-  if (post.error || (!humanApproved && (post.gate_weakening.detected || post.review_gate.human_approval_required))) {
+  if (post.error || post.config_error || (!humanApproved && (post.gate_weakening.detected || post.gate_change.human_approval_required))) {
     failed = true;
   }
   return finalizeReceipt(effectiveReceipt, resolvedDir, {
     ...wsField, overall_status: failed ? 'failed' : 'passed', mode,
     base_ref: post.base_ref, working_tree_hash: post.working_tree_hash,
-    ...(post.error ? { error: post.error } : {}), ...(config_error ? { config_error } : {}),
-    over_budget_gates: overBudgetGates, review_gate: post.review_gate,
+    ...(post.error ? { error: post.error } : {}), ...(config_error ? { config_error } : (post.config_error ? { config_error: post.config_error } : {})),
+    over_budget_gates: overBudgetGates, gate_change: post.gate_change,
     gate_weakening: post.gate_weakening, gates,
   }, streamLogsToStderr, { externalMode, realRepoDir });
 }
 
 const USAGE = `Usage: run-gates.mjs [options]
   --repo <dir> --base <ref> --mode <uncommitted|branch> --branch --config <path>
-  --workspace <dir> --base-config <path> --receipt <path> --rework --human-approved
+  --workspace <dir> --base-config <path> --receipt <path> --human-approved
   --allow-empty-gates --quiet -h|--help
 `;
 
@@ -286,7 +287,7 @@ function main() {
   const receipt = runTrustGates({
     repoDir: v.repo, baseRef: v.base, configPath: v.config, mode: v.mode, receiptPath: v.receipt,
     workspaceDir: v.workspace, baseConfigPath: v['base-config'],
-    rework: v.rework, humanApproved: v['human-approved'],
+    humanApproved: v['human-approved'],
     allowEmptyGates: v['allow-empty-gates'], streamLogsToStderr: !v.quiet,
   });
   console.log(JSON.stringify(receipt, null, 2));
