@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "trust-gates",
-      "description": "Deterministic review triggers, monotonic ratchets, fault-injection validation, reverse ablation pruning, and reversibility-tied rollback.",
+      "description": "Deterministic L0/L1 verification, monotonic ratchets, fault-injection hardening, reverse ablation pruning, and tree-bound receipts.",
       "version": "0.1.0",
       "source": "./"
     }

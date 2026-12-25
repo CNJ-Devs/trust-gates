@@ -11,31 +11,8 @@ export const DEFAULT_CONFIG_PATH = 'trust-gates.json';
 export const BASELINE_CONFIG_FILENAME = 'trust-gates.baseline.json';
 export const RECEIPT_ENV_VAR = 'TRUST_GATES_RECEIPT_PATH';
 export const VALID_MODES = new Set(['uncommitted', 'branch']);
-export const DEFAULT_BLAST_RADIUS = Object.freeze({ maxFiles: 5, maxChangedLines: 120 });
+const CONFIG_ALLOWED_KEYS = new Set(['version', 'receiptPath', 'gates']);
 const OVERRIDE_ALLOWED_KEYS = new Set(['version', 'receiptPath']);
-
-export const DEFAULT_PROTECTED_PATTERNS = Object.freeze([
-  'tests/**', 'test/**', '__tests__/**', 'e2e/**', 'spec/**', 'specs/**', '*.test.*', '*.spec.*',
-  'scripts/verify*', 'scripts/check-*', 'scripts/smoke-test*', 'scripts/gate*', 'scripts/run-*',
-  'skills/*/scripts/verify*', 'skills/*/scripts/check-*', 'skills/*/scripts/smoke-test*',
-  'skills/*/scripts/gate*', 'skills/*/scripts/run-*',
-  'Makefile', '.github/workflows/**', '.gitlab-ci.yml', '.gitlab/ci/**', 'schemas/**', 'skills/*/SKILL.md', 'skills/*/playbooks/**',
-  'skills/*/references/**', 'trust-gates.json', 'AGENTS.md', 'CLAUDE.md', 'package.json',
-  'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'Cargo.lock', 'poetry.lock', 'go.sum',
-  'Dockerfile*', 'compose*.yml', 'compose*.yaml', 'docker-compose*.yml', 'docker-compose*.yaml',
-  'Caddyfile*', 'caddy/**', '*.tf', 'helm/**', 'k8s/**', 'infra/**', '*.sql', 'migrations/**',
-  '**/migrations/**', '*migration*', '**/*migration*/**', '*backup*', '**/*backup*/**',
-  '*restore*', '**/*restore*/**', '*auth*', '**/*auth*/**',
-]);
-
-export const DEFAULT_ANTI_BYPASS_PATTERNS = Object.freeze([
-  '--no-verify', 'danger-full-access', '\\.(?:skip|todo|only)\\s*\\(',
-  '\\b(?:xit|xtest|xdescribe|fit|fdescribe)\\s*\\(', '\\bt\\.(?:skip|todo)\\s*\\(',
-  '\\{[^}\\r\\n]*\\b(?:skip|todo|only)\\s*:\\s*(?:true\\b|[\'"])',
-  '@ts-ignore\\b|@ts-nocheck\\b', 'eslint-disable(?:-next-line)?\\b', '#\\s*type:\\s*ignore\\b',
-  '#\\s*noqa\\b', '\\bDROP\\s+(?:DATABASE|TABLE)\\b', '\\bTRUNCATE\\s+TABLE\\b',
-  ':latest(?=["\'\\s,\\]}]|$)', '@latest(?=["\'\\s,\\]}]|$)',
-]);
 
 const TEST_FILE_RE = /(?:(^|\/)(tests?|__tests__|e2e|spec|specs)\/.*|\.(test|spec)\.[^/]+$)/i;
 const GATE_FILE_RE =
@@ -73,15 +50,6 @@ const normalizeRelPath = (p) => {
   const s = process.platform === 'win32' ? String(p ?? '').replace(/\\/g, '/') : String(p ?? '');
   return s.replace(/^(\.\/)+/, '').replace(/^\/+/, '');
 };
-
-function globToRegExp(pat) {
-  const norm = normalizeRelPath(pat);
-  // NUL placeholders protect globstars while single-star wildcards are expanded.
-  const rx = norm.replace(/[\\^$.|+()[\]{}]/g, '\\$&').replace(/\*\*\//g, '\0D').replace(/\*\*/g, '\0A')
-    .replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\0D/g, '(?:.*/)?').replace(/\0A/g, '.*');
-  // Match case variants consistently across filesystems.
-  return new RegExp(`${norm.includes('/') ? '^' : '^(?:.*/)?'}${rx}$`, 'i');
-}
 
 const isTestFilePath = p => TEST_FILE_RE.test(normalizeRelPath(p));
 const isCriticalGateFile = p => GATE_FILE_RE.test(normalizeRelPath(p));
@@ -147,7 +115,6 @@ export function parseCommonCli(usage, extraOptions = {}) {
         repo: { type: 'string', default: process.cwd() }, base: { type: 'string' },
         mode: { type: 'string', default: 'uncommitted' }, branch: { type: 'boolean', default: false },
         config: { type: 'string' }, workspace: { type: 'string' }, 'base-config': { type: 'string' },
-        rework: { type: 'boolean', default: false },
         'human-approved': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false }, ...extraOptions,
       },
@@ -749,22 +716,10 @@ export function checkInRepoReceiptPath(repoDir, absReceipt) {
   return null;
 }
 
-function assertValidConfig(cfg) {
+function assertValidConfig(cfg, { rejectUnsupportedKeys = true } = {}) {
   reqCfg(isObj(cfg), 'Config must be a JSON object');
   reqCfg(cfg.version === 1, 'Config version must be 1');
   validateReceiptPathValue(cfg.receiptPath, 'receiptPath');
-  reqCfg(isOptBool(cfg.alwaysRequireReview), 'alwaysRequireReview must be a boolean');
-  for (const field of ['protectedPaths', 'antiBypassPatterns']) {
-    const v = cfg[field];
-    reqCfg(v === undefined || (Array.isArray(v) && v.every(s => typeof s === 'string' && s.trim())),
-      `${field} must be an array of non-empty strings`);
-  }
-  if (cfg.blastRadius !== undefined) {
-    reqCfg(isObj(cfg.blastRadius), 'blastRadius must be an object');
-    for (const k of ['maxFiles', 'maxChangedLines']) {
-      reqCfg(isOptPosInt(cfg.blastRadius[k]), `blastRadius.${k} must be a positive integer`);
-    }
-  }
   if (cfg.gates !== undefined) {
     reqCfg(Array.isArray(cfg.gates), 'gates must be an array');
     const seenIds = new Set();
@@ -775,6 +730,17 @@ function assertValidConfig(cfg) {
       seenIds.add(g.id);
       reqCfg(isOptPosInt(g.budgetMs), `Gate "${g.id}" budgetMs must be a positive integer`);
       reqCfg(isOptBool(g.allowSkipped), `Gate "${g.id}" allowSkipped must be a boolean`);
+    }
+  }
+  if (rejectUnsupportedKeys) {
+    const disallowed = Object.keys(cfg).filter(k => !CONFIG_ALLOWED_KEYS.has(k));
+    if (disallowed.length > 0) {
+      const err = new Error(
+        `Config contains unsupported key(s): ${disallowed.join(', ')} (only version, receiptPath, and gates are permitted)`
+      );
+      err.unsupportedKeysOnly = true;
+      err.parsedConfig = cfg;
+      throw err;
     }
   }
   return cfg;
@@ -820,12 +786,6 @@ export function loadRepoConfig(repoDir, configPath = DEFAULT_CONFIG_PATH, gitRef
       `${displayPath} must not be inside Git metadata (${gitMeta})`);
   }
   return loadConfigFileStrict(absConfig, displayPath, { checkAncestors: false });
-}
-
-export function isProtectedPath(filePath, extraPatterns = []) {
-  const norm = normalizeRelPath(filePath);
-  return Boolean(norm) && (isTestFilePath(norm) || isCriticalGateFile(norm)
-    || [...DEFAULT_PROTECTED_PATTERNS, ...extraPatterns].some(p => globToRegExp(p).test(norm)));
 }
 
 function getSnapshotDiffArgs(mode, baseCommit) {
@@ -912,18 +872,6 @@ const isLimitRelaxed = (prev, next) => prev !== undefined && (next === undefined
 
 function diffConfigRatchet(baseCfg, currCfg, displayPath, violations) {
   const push = msg => violations.push(`${displayPath}: ${msg}`);
-  if (baseCfg.alwaysRequireReview === true && currCfg.alwaysRequireReview !== true) {
-    push(`lowered alwaysRequireReview from true to ${String(currCfg.alwaysRequireReview ?? false)}.`);
-  }
-  for (const field of ['protectedPaths', 'antiBypassPatterns']) {
-    const curr = new Set(currCfg[field] ?? []);
-    for (const entry of baseCfg[field] ?? []) if (!curr.has(entry)) push(`removed ${field} entry "${entry}".`);
-  }
-  for (const k of ['maxFiles', 'maxChangedLines']) {
-    const prev = baseCfg.blastRadius?.[k] ?? DEFAULT_BLAST_RADIUS[k];
-    const next = currCfg.blastRadius?.[k] ?? DEFAULT_BLAST_RADIUS[k];
-    if (next > prev) push(`relaxed blastRadius.${k} (${prev} -> ${next}).`);
-  }
   const currGates = new Map((currCfg.gates ?? []).map(g => [g.id, g]));
   for (const prev of baseCfg.gates ?? []) {
     const next = currGates.get(prev.id);
@@ -969,14 +917,17 @@ function evaluateRatchetInternal(validation, configPath, humanApproved, cachedCf
     if (target.symlink) violations.push(`Replaced ${displayPath} with a symbolic link.`);
     else if (!target.exists) violations.push(`Deleted ${displayPath} that existed in ${baseLabel}.`);
     else {
-      let currCfg = cachedCfg?.cfg ?? null;
-      if (cachedCfg?.cfgError) violations.push(`Corrupted ${displayPath}: ${cachedCfg.cfgError}`);
+      let currCfg = cachedCfg?.cfg ?? cachedCfg?.cfgForRatchet ?? null;
+      if (!currCfg && cachedCfg?.cfgError) violations.push(`Corrupted ${displayPath}: ${cachedCfg.cfgError}`);
       else if (!cachedCfg) {
         try {
           currCfg = externalMode
             ? loadConfigFileStrict(absConfig, displayPath)
             : loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix);
-        } catch (err) { violations.push(`Corrupted ${displayPath}: ${err.message}`); }
+        } catch (err) {
+          if (err?.unsupportedKeysOnly) currCfg = err.parsedConfig;
+          else violations.push(`Corrupted ${displayPath}: ${err.message}`);
+        }
       }
       if (currCfg) diffConfigRatchet(baseCfg, currCfg, displayPath, violations);
     }
@@ -986,23 +937,10 @@ function evaluateRatchetInternal(validation, configPath, humanApproved, cachedCf
     ? showGitFile(realRepoDir, repoPrefix, baseCommit, repoRelConfig)
     : null;
   let gitBaseCfg = null;
-  try { if (baseRaw !== null) gitBaseCfg = assertValidConfig(JSON.parse(baseRaw)); } catch {}
+  try { if (baseRaw !== null) gitBaseCfg = assertValidConfig(JSON.parse(baseRaw), { rejectUnsupportedKeys: false }); } catch {}
 
   for (const b of extBaselines) compareAgainstBaseline(b.cfg, b.label);
   if (gitBaseCfg) compareAgainstBaseline(gitBaseCfg, baseRef);
-  if (extBaselines.length === 0 && !gitBaseCfg) {
-    let currCfg = cachedCfg?.cfg ?? null;
-    if (!cachedCfg) {
-      try {
-        currCfg = externalMode
-          ? loadConfigFileStrict(absConfig, displayPath)
-          : loadRepoConfig(realRepoDir, configPath, mode === 'branch' ? 'HEAD' : null, repoPrefix);
-      } catch {}
-    }
-    if (currCfg) {
-      diffConfigRatchet({ version: 1, blastRadius: DEFAULT_BLAST_RADIUS }, currCfg, displayPath, violations);
-    }
-  }
 
   const statusList = baseCommit ? collectUniqueNameStatus(realRepoDir, getSnapshotDiffArgs(mode, baseCommit)) : [];
   for (const { status, oldPath, newPath } of statusList) {
@@ -1097,62 +1035,17 @@ export function computeWorkingTreeHash(repoDir, baseRef = undefined, { mode = 'u
   return computeHashInternal(validation);
 }
 
-function collectDiffStats(repoDir, diffArgsList, untrackedItems) {
-  const addedEntries = [];
-  const seen = new Set();
-  const push = (source, line) => {
-    const key = `${source}\0${line}`;
-    if (!seen.has(key)) { seen.add(key); addedEntries.push({ source, line }); }
-  };
-
-  // The staged and working snapshots can contain the same edits. Summing them would inflate the blast radius.
-  let maxSnapshotLines = 0;
-  for (const args of diffArgsList) {
-    let file = 'git-diff';
-    for (const line of gitQuoted(repoDir, ['diff', '--relative', '-U0', ...args]).split(/\r?\n/)) {
-      if (line.startsWith('+++ b/')) file = line.slice(6);
-      else if (line.startsWith('+') && !line.startsWith('+++ ')) push(file, line.slice(1));
-    }
-    let snapLines = 0;
-    const tokens = gitNulTokens(repoDir, ['diff', '--relative', '--numstat', ...args]);
-    for (let i = 0; i < tokens.length; i += 1) {
-      const parts = tokens[i]?.split('\t') ?? [];
-      if (parts.length < 3) continue;
-      snapLines += (Number.parseInt(parts[0], 10) || 0) + (Number.parseInt(parts[1], 10) || 0);
-      if (parts[2] === '') i += 2;
-    }
-    if (snapLines > maxSnapshotLines) maxSnapshotLines = snapLines;
-  }
-
-  let untrackedLineCount = 0;
-  const rootPrefix = Buffer.from(`${repoDir}${path.sep}`, 'utf8');
-  for (const item of untrackedItems) {
-    const abs = Buffer.isBuffer(item) ? Buffer.concat([rootPrefix, item]) : path.join(repoDir, item);
-    const label = normalizeRelPath(Buffer.isBuffer(item) ? item.toString('utf8') : item);
-    try {
-      const st = fs.lstatSync(abs);
-      if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > GIT_MAX_BUFFER) continue;
-      const raw = fs.readFileSync(abs);
-      if (raw.includes(0)) continue;
-      const lines = raw.toString('utf8').split(/\r?\n/);
-      untrackedLineCount += lines.length;
-      for (const line of lines) push(label, line);
-    } catch {}
-  }
-  return { addedEntries, changedLines: maxSnapshotLines + untrackedLineCount };
-}
-
 const makeReport = (repoDir, mode, overrides = {}) => ({
-  schema: 'trust-gates/diff-check/v1', repo_dir: repoDir, mode, base_ref: null, working_tree_hash: null,
-  changed_files: [], changed_lines: 0,
-  review_gate: { required: false, human_approval_required: false, human_approved: false, reasons: [] },
+  schema: 'trust-gates/diff-check/v2', repo_dir: repoDir, mode, base_ref: null, working_tree_hash: null,
+  changed_files: [],
+  gate_change: { detected: false, files: [], human_approval_required: false, human_approved: false },
   gate_weakening: { detected: false, human_approval_required: false, human_approved: false, violations: [] },
   ...overrides,
 });
 
 export function evaluateRepoGate({
   repoDir = process.cwd(), baseRef = undefined, configPath = undefined,
-  mode = 'uncommitted', rework = false, humanApproved = false,
+  mode = 'uncommitted', humanApproved = false,
   globalConfigPath = undefined, env = process.env,
   workspaceDir = undefined, baseConfigPath = undefined,
 } = {}) {
@@ -1160,7 +1053,6 @@ export function evaluateRepoGate({
   if (!validation.ok) return makeReport(validation.resolvedDir, mode, { error: validation.error });
 
   const { resolvedDir, realRepoDir, repoPrefix, baseCommit, baseExists } = validation;
-  const reasons = [];
   let extCtx = null;
   try {
     extCtx = resolveExternalContext({ realRepoDir, workspaceDir, configPath, baseConfigPath });
@@ -1185,7 +1077,7 @@ export function evaluateRepoGate({
       }
     }
 
-    let [cfg, cfgError] = [null, undefined];
+    let [cfg, cfgError, cfgForRatchet] = [null, undefined, null];
     const displayConfig = extCtx.displayConfig;
     try {
       cfg = extCtx.externalMode
@@ -1193,7 +1085,7 @@ export function evaluateRepoGate({
         : loadRepoConfig(realRepoDir, configPath ?? DEFAULT_CONFIG_PATH, mode === 'branch' ? 'HEAD' : null, repoPrefix);
     } catch (err) {
       cfgError = err instanceof Error ? err.message : String(err);
-      reasons.push(`gate_config_invalid: ${cfgError}`);
+      if (err?.unsupportedKeysOnly) cfgForRatchet = err.parsedConfig;
     }
     try {
       resolveReceiptSetting({
@@ -1207,7 +1099,6 @@ export function evaluateRepoGate({
         error: ovErr,
       });
     }
-    if (cfg?.alwaysRequireReview) reasons.push(`always_require_review: ${displayConfig} mandates review on every change`);
 
     const diffArgsList = getSnapshotDiffArgs(mode, baseCommit);
     const nameStatus = collectUniqueNameStatus(realRepoDir, diffArgsList);
@@ -1218,48 +1109,20 @@ export function evaluateRepoGate({
     ])].filter(Boolean);
 
     const repoRelConfig = extCtx.externalMode ? null : resolveConfigLocation(realRepoDir, configPath ?? DEFAULT_CONFIG_PATH).repoRelConfig;
-    const extraProt = [...(cfg?.protectedPaths ?? []), ...(repoRelConfig ? [repoRelConfig] : [])];
-    const protectedHits = allChanged.filter(f => isProtectedPath(f, extraProt));
-    if (protectedHits.length > 0) reasons.push(`protected_paths: ${protectedHits.join(', ')}`);
-
-    const newFiles = [...new Set([...nameStatus.filter(e => e.status === 'A').map(e => e.newPath), ...untracked])].filter(Boolean);
-    if (newFiles.length > 0) reasons.push(`new_files: ${newFiles.join(', ')}`);
-
-    const { addedEntries, changedLines } = collectDiffStats(realRepoDir, diffArgsList, untrackedBufs);
-    const compiled = [];
-    for (const raw of [...DEFAULT_ANTI_BYPASS_PATTERNS, ...(cfg?.antiBypassPatterns ?? [])]) {
-      try { compiled.push({ raw, regex: new RegExp(raw, 'i') }); }
-      catch { reasons.push(`invalid_anti_bypass_pattern: ${raw}`); }
-    }
-    const patternHits = new Set();
-    for (const { source, line } of addedEntries) {
-      for (const { raw, regex } of compiled) if (regex.test(line)) patternHits.add(`${source} matches /${raw}/`);
-    }
-    if (patternHits.size > 0) reasons.push(`anti_bypass_pattern: ${[...patternHits].slice(0, 5).join('; ')}`);
-
-    const maxFiles = cfg?.blastRadius?.maxFiles ?? DEFAULT_BLAST_RADIUS.maxFiles;
-    const maxLines = cfg?.blastRadius?.maxChangedLines ?? DEFAULT_BLAST_RADIUS.maxChangedLines;
-    if (allChanged.length > maxFiles) reasons.push(`blast_radius: ${allChanged.length} changed files exceeds threshold (${maxFiles})`);
-    if (changedLines > maxLines) reasons.push(`blast_radius: ${changedLines} changed lines exceeds threshold (${maxLines})`);
-    const deletedOrRenamed = nameStatus.filter(e => 'DR'.includes(e.status))
-      .map(e => (e.status === 'R' ? `${e.oldPath} -> ${e.newPath}` : e.oldPath));
-    if (deletedOrRenamed.length > 0) reasons.push(`blast_radius: deleted or renamed files (${deletedOrRenamed.join(', ')})`);
-    if (rework) reasons.push('execution_signal: task ran as a rework/retry loop');
-
-    const gateWeakening = evaluateRatchetInternal(validation, configPath, humanApproved, { cfg, cfgError }, extCtx);
-    for (const v of gateWeakening.violations) reasons.push(`gate_weakening: ${v}`);
     const gateChanges = allChanged.filter(f => isCriticalGateFile(f) || (repoRelConfig !== null && f === repoRelConfig));
-    if (!gateWeakening.detected && gateChanges.length > 0) reasons.push(`gate_change: ${gateChanges.join(', ')}`);
-
-    const humanApprovalRequired = Boolean(gateWeakening.human_approval_required || gateChanges.length > 0 || cfgError);
+    const gateWeakening = evaluateRatchetInternal(validation, configPath, humanApproved, { cfg, cfgError, cfgForRatchet }, extCtx);
+    const gateChange = {
+      detected: gateChanges.length > 0,
+      files: gateChanges,
+      human_approval_required: gateChanges.length > 0,
+      human_approved: gateChanges.length > 0 ? Boolean(humanApproved) : false,
+    };
     return makeReport(resolvedDir, mode, {
       ...(extCtx.externalMode ? { workspace_dir: extCtx.absWorkspace } : {}),
       base_ref: baseExists ? validation.baseRef : null, working_tree_hash: computeHashInternal(validation),
-      changed_files: allChanged, changed_lines: changedLines,
-      review_gate: {
-        required: reasons.length > 0, human_approval_required: humanApprovalRequired,
-        human_approved: humanApprovalRequired ? Boolean(humanApproved) : false, reasons,
-      },
+      changed_files: allChanged,
+      ...(cfgError ? { config_error: cfgError } : {}),
+      gate_change: gateChange,
       gate_weakening: gateWeakening,
     });
   } catch (err) {
@@ -1272,7 +1135,7 @@ export function evaluateRepoGate({
 
 const USAGE = `Usage: gate-check.mjs [options]
   --repo <dir> --base <ref> --mode <uncommitted|branch> --branch --config <path>
-  --workspace <dir> --base-config <path> --rework --human-approved --no-fail -h|--help
+  --workspace <dir> --base-config <path> --human-approved --no-fail -h|--help
 `;
 
 function main() {
@@ -1281,11 +1144,12 @@ function main() {
   const report = evaluateRepoGate({
     repoDir: v.repo, baseRef: v.base, configPath: v.config,
     workspaceDir: v.workspace, baseConfigPath: v['base-config'],
-    mode: v.mode, rework: v.rework, humanApproved: v['human-approved'],
+    mode: v.mode, humanApproved: v['human-approved'],
   });
   console.log(JSON.stringify(report, null, 2));
   if (report.error) process.exitCode = 1;
   else if (report.gate_weakening.detected && !v['human-approved'] && !v['no-fail']) process.exitCode = 2;
+  else if (report.config_error) process.exitCode = 1;
 }
 
 if (isMainScript(import.meta.url)) main();

@@ -99,10 +99,6 @@ function baseExternalConfig(overrides = {}) {
   return {
     version: 1,
     receiptPath: null,
-    alwaysRequireReview: false,
-    protectedPaths: ['src/core/**'],
-    antiBypassPatterns: ['FORBIDDEN_TOKEN'],
-    blastRadius: { maxFiles: 5, maxChangedLines: 120 },
     gates: [
       { id: 'L0:check', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
       { id: 'L1:smoke', command: 'node -e "process.stdout.write(\'ok\\n\')"', budgetMs: 10000 },
@@ -121,6 +117,8 @@ describe('External --workspace zero-footprint mode', () => {
     const gitBefore = snapshotDir(path.join(repo, '.git'));
     const gcRes = runCli(GATE_CHECK, ['--repo', repo, '--workspace', ws]);
     assert.equal(gcRes.status, 0, gcRes.stderr);
+    assert.equal(gcRes.json.schema, 'trust-gates/diff-check/v2');
+    assert.equal('review_gate' in gcRes.json, false);
     assert.equal(gcRes.json.workspace_dir, path.resolve(ws));
     assert.equal(fs.existsSync(path.join(ws, 'trust-gates.baseline.json')), false, 'gate-check must be read-only');
     assert.deepEqual(snapshotDir(path.join(repo, '.git')), gitBefore);
@@ -129,6 +127,8 @@ describe('External --workspace zero-footprint mode', () => {
     const gitBeforeRun = snapshotDir(path.join(repo, '.git'));
     const runRes = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
     assert.equal(runRes.status, 0, runRes.stderr);
+    assert.equal(runRes.json.schema, 'trust-gates/receipt/v2');
+    assert.equal('review_gate' in runRes.json, false);
     assert.equal(runRes.json.overall_status, 'passed');
     assert.equal(runRes.json.workspace_dir, path.resolve(ws));
     assert.equal(runRes.json.gates.length, 2);
@@ -233,14 +233,14 @@ describe('External --workspace zero-footprint mode', () => {
 });
 
 describe('External-config monotonic ratchet and --base-config', () => {
-  it('blocks gate deletion, budgetMs raise, alwaysRequireReview lowering, threshold weakening, and command swap', () => {
+  it('blocks gate deletion, budgetMs raise/removal, allowSkipped opt-in, and command swap', () => {
     const root = makeTempDir();
     const repo = initRepo(path.join(root, 'target'));
     const ws = path.join(root, 'ext-ws');
     const cfgPath = path.join(ws, 'trust-gates.json');
     const baselinePath = path.join(ws, 'trust-gates.baseline.json');
 
-    const initial = baseExternalConfig({ alwaysRequireReview: true });
+    const initial = baseExternalConfig();
     writeJson(cfgPath, initial);
     const seed = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
     assert.equal(seed.status, 0, seed.stderr);
@@ -252,11 +252,6 @@ describe('External-config monotonic ratchet and --base-config', () => {
       ['raised budgetMs', { gates: [{ ...initial.gates[0], budgetMs: 9000 }, initial.gates[1]] }],
       ['removed budgetMs', { gates: [{ id: initial.gates[0].id, command: initial.gates[0].command }, initial.gates[1]] }],
       ['enabled allowSkipped', { gates: [{ ...initial.gates[0], allowSkipped: true }, initial.gates[1]] }],
-      ['lowered alwaysRequireReview', { alwaysRequireReview: false }],
-      ['removed protectedPaths', { protectedPaths: [] }],
-      ['removed antiBypassPatterns', { antiBypassPatterns: [] }],
-      ['raised maxFiles', { blastRadius: { maxFiles: 10, maxChangedLines: 120 } }],
-      ['raised maxChangedLines', { blastRadius: { maxFiles: 5, maxChangedLines: 200 } }],
     ];
 
     for (const [label, patch] of mutations) {
@@ -300,7 +295,7 @@ describe('External-config monotonic ratchet and --base-config', () => {
     const tamperScript = path.join(root, 'tamper.mjs');
     fs.writeFileSync(
       tamperScript,
-      `import fs from 'node:fs';\nconst p = ${JSON.stringify(cfgPath)};\nconst c = JSON.parse(fs.readFileSync(p, 'utf8'));\nc.blastRadius.maxFiles = 99;\nfs.writeFileSync(p, JSON.stringify(c));\n`,
+      `import fs from 'node:fs';\nconst p = ${JSON.stringify(cfgPath)};\nconst c = JSON.parse(fs.readFileSync(p, 'utf8'));\nc.gates[0].budgetMs = 99999;\nfs.writeFileSync(p, JSON.stringify(c));\n`,
       'utf8'
     );
     writeJson(cfgPath, baseExternalConfig({
@@ -396,7 +391,11 @@ describe('External-config monotonic ratchet and --base-config', () => {
     }));
     const dupRes = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
     assert.equal(dupRes.status, 1);
-    assert.equal(dupRes.json.review_gate.reasons.some(r => /Duplicate gate id/i.test(r)), true);
+    assert.match(dupRes.json.config_error, /Duplicate gate id/i);
+    assert.equal('review_gate' in dupRes.json, false);
+    const dupGc = runCli(GATE_CHECK, ['--repo', repo, '--workspace', ws]);
+    assert.equal(dupGc.status, 1);
+    assert.match(dupGc.json.config_error, /Duplicate gate id/i);
     const dupApproved = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--human-approved', '--quiet']);
     assert.equal(dupApproved.status, 1);
     assert.match(dupApproved.json.config_error, /Duplicate gate id/i);
@@ -588,10 +587,13 @@ describe('GitLab CI monotonic ratchet coverage', () => {
     );
     const res = runCli(GATE_CHECK, ['--repo', repo]);
     assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.schema, 'trust-gates/diff-check/v2');
+    assert.equal('review_gate' in res.json, false);
     assert.equal(res.json.gate_weakening.detected, false);
-    assert.equal(res.json.review_gate.required, true);
-    assert.equal(res.json.review_gate.human_approval_required, true);
-    assert.equal(res.json.review_gate.reasons.some(r => r.startsWith('gate_change:')), true);
+    assert.equal(res.json.gate_change.detected, true);
+    assert.equal(res.json.gate_change.human_approval_required, true);
+    assert.equal(res.json.gate_change.human_approved, false);
+    assert.deepEqual(res.json.gate_change.files, ['.gitlab-ci.yml']);
   });
 
   it('tracks GitLab CI job names containing / and : accurately', () => {
@@ -664,12 +666,15 @@ describe('In-repo regression safety (--workspace omitted)', () => {
     const baseCommit = git(repo, ['rev-parse', 'HEAD']);
     const runRes = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
     assert.equal(runRes.status, 0, runRes.stderr);
+    assert.equal(runRes.json.schema, 'trust-gates/receipt/v2');
+    assert.equal('review_gate' in runRes.json, false);
     assert.equal('workspace_dir' in runRes.json, false);
     assert.equal(fs.existsSync(path.join(repo, '.trust-gates/receipt.json')), true);
 
     // Branch mode clean check
     const branchRes = runCli(GATE_CHECK, ['--repo', repo, '--branch', '--base', baseCommit]);
     assert.equal(branchRes.status, 0, branchRes.stderr);
+    assert.equal(branchRes.json.schema, 'trust-gates/diff-check/v2');
     assert.equal('workspace_dir' in branchRes.json, false);
 
     // GitHub Actions weakening
@@ -690,5 +695,91 @@ describe('In-repo regression safety (--workspace omitted)', () => {
     const skipRes = runCli(RUN_GATES, ['--repo', repo, '--human-approved', '--quiet']);
     assert.equal(skipRes.status, 1);
     assert.equal(skipRes.json.gates[0].fake_green_reason, 'skipped_tests_detected');
+  });
+
+  it('rejects removed legacy config keys and --rework while keeping v1->v2 gate ratchet continuity', () => {
+    const root = makeTempDir();
+    const gate0 = { id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 };
+    const gate1 = { id: 'L1:smoke', command: 'node -e "process.exit(0)"', budgetMs: 10000 };
+    const repo = initRepo(path.join(root, 'v2-refocus'), {
+      'trust-gates.json': JSON.stringify({
+        $schema: 'https://example.com/trust-gates.schema.json',
+        version: 1,
+        alwaysRequireReview: true,
+        protectedPaths: ['src/**'],
+        antiBypassPatterns: ['TODO'],
+        blastRadius: { maxFiles: 3, maxChangedLines: 50 },
+        gates: [gate0, gate1],
+      }, null, 2),
+    });
+
+    // Unchanged committed v1 config fails with exit 1 config_error (not exit 2 gate_weakening)
+    const unchanged = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(unchanged.status, 1);
+    assert.equal(unchanged.json.gate_weakening.detected, false);
+    assert.match(unchanged.json.config_error, /unsupported key/i);
+
+    // Active v1 config with legacy keys fails closed and still catches dropped gates as exit 2
+    for (const key of ['alwaysRequireReview', 'protectedPaths', 'antiBypassPatterns', 'blastRadius', 'unknownKey']) {
+      const cfg = { version: 1, gates: [gate0], [key]: key === 'alwaysRequireReview' ? false : key === 'blastRadius' ? { maxFiles: 5 } : [] };
+      fs.writeFileSync(path.join(repo, 'trust-gates.json'), `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+      const gcRes = runCli(GATE_CHECK, ['--repo', repo]);
+      assert.equal(gcRes.status, 2, `dropping gate1 during migration with ${key} must still exit 2`);
+      assert.equal(gcRes.json.gate_weakening.detected, true);
+      assert.equal(gcRes.json.gate_weakening.violations.some(v => /removed gate "L1:smoke"/.test(v)), true);
+      assert.match(gcRes.json.config_error, /unsupported key/i);
+    }
+
+    // Newly added in-repo config with unsupported key includes config_error in blocked receipt under --quiet
+    const freshRepo = initRepo(path.join(root, 'fresh-unsupported'));
+    fs.writeFileSync(path.join(freshRepo, 'trust-gates.json'), JSON.stringify({
+      version: 1, protectedPaths: ['src/**'], gates: [gate0],
+    }, null, 2));
+    const blockedUnsupported = runCli(RUN_GATES, ['--repo', freshRepo, '--quiet']);
+    assert.equal(blockedUnsupported.status, 1);
+    assert.equal(blockedUnsupported.json.gate_change.detected, true);
+    assert.match(blockedUnsupported.json.config_error, /unsupported key/i);
+
+    // Active legacy key rejected even when keeping all gates
+    fs.writeFileSync(path.join(repo, 'trust-gates.json'), JSON.stringify({
+      version: 1, protectedPaths: ['src/**'], gates: [gate0, gate1],
+    }, null, 2));
+    const legacyKeep = runCli(RUN_GATES, ['--repo', repo, '--human-approved', '--quiet']);
+    assert.equal(legacyKeep.status, 1);
+    assert.match(legacyKeep.json.config_error, /unsupported key/i);
+
+    // Clean v2 active config dropping a gate from historical v1 base (including $schema) still triggers gate_weakening
+    fs.writeFileSync(path.join(repo, 'trust-gates.json'), JSON.stringify({
+      version: 1, gates: [gate0],
+    }, null, 2));
+    const migrateDrop = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(migrateDrop.status, 2);
+    assert.equal(migrateDrop.json.gate_weakening.detected, true);
+    assert.equal(migrateDrop.json.gate_weakening.violations.some(v => /removed gate "L1:smoke"/.test(v)), true);
+
+    // Stripping legacy keys cleanly without dropping gates triggers gate_change (not gate_weakening)
+    fs.writeFileSync(path.join(repo, 'trust-gates.json'), JSON.stringify({
+      version: 1, gates: [gate0, gate1],
+    }, null, 2));
+    const unapproved = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(unapproved.status, 1);
+    assert.equal(unapproved.json.gate_weakening.detected, false);
+    assert.equal(unapproved.json.gate_change.detected, true);
+    assert.equal(unapproved.json.gate_change.human_approval_required, true);
+    assert.equal(unapproved.json.gate_change.human_approved, false);
+    assert.deepEqual(unapproved.json.gate_change.files, ['trust-gates.json']);
+
+    const approved = runCli(RUN_GATES, ['--repo', repo, '--human-approved', '--quiet']);
+    assert.equal(approved.status, 0, approved.stderr);
+    assert.equal(approved.json.gate_change.detected, true);
+    assert.equal(approved.json.gate_change.human_approved, true);
+    assert.equal('review_gate' in approved.json, false);
+
+    // --rework CLI flag is rejected
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--rework']).status, 1);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--rework', '--quiet']).status, 1);
+
+    // rollback playbook removed
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, 'skills/trust-gates/playbooks/rollback.md')), false);
   });
 });

@@ -1,16 +1,6 @@
 {
   "version": 1,
   "receiptPath": null,
-  "alwaysRequireReview": false,
-  "protectedPaths": [
-    "src/core/**",
-    "docs/*contract*.md"
-  ],
-  "antiBypassPatterns": [],
-  "blastRadius": {
-    "maxFiles": 5,
-    "maxChangedLines": 120
-  },
   "gates": [
     {
       "id": "L0:lint-and-types",
