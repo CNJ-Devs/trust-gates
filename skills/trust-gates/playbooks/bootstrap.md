@@ -1,12 +1,19 @@
 # Playbook: `bootstrap` — Establish Minimal Native Gates
 
-Goal: Give any repo fast, trustworthy, repo-native L0/L1 gates without bloat.
+Goal: Give any repo — existing codebase or Day-0 empty/pre-code repo — fast, trustworthy, repo-native L0/L1 gates without bloat.
 
-## Step 1: Classify Repo & Confirm Core Invariants
+## Choose Your Path
+
+- **Path A — Existing-Code Repo**: Has source code, tooling, and runnable build/test commands. Follow Steps 1–4 below.
+- **Path B — Day-0 Empty / Pre-Code Repo** (including `unborn HEAD` with 0 commits or docs-only repos): No runnable source/test commands exist yet. Follow the **Day-0 Path** below.
+
+## Path A: Existing-Code Repos
+
+### Step 1: Classify Repo & Confirm Core Invariants
 
 Inspect layout, tooling, and runtime surfaces read-only. Name **3-5 non-negotiable invariants** (main happy path against built artifacts, backward compatibility, contract/safety boundaries) and **confirm the invariants with the human owner** before locking them into repo gates.
 
-## Step 2: Pick a Lean Stack Profile (`L0 <= 5s`, `L1 <= 60s`)
+### Step 2: Pick a Lean Stack Profile (`L0 <= 5s`, `L1 <= 60s`)
 
 | Stack | L0 Fast Static (`<= 5s`, every edit) | L1 Real-Artifact Check (`<= 60s`, on change) |
 | :--- | :--- | :--- |
@@ -16,16 +23,26 @@ Inspect layout, tooling, and runtime surfaces read-only. Name **3-5 non-negotiab
 | **Infra / Docker** | Syntax + `compose config` topology/tag/port check | Ephemeral boot + auth/health + config smoke |
 | **Data / Pipelines** | SQL/schema lint + idempotency check | Temp-DB migration from old snapshot + old-data read |
 
-## Step 3: Scaffold Repo-Owned Gate Scripts
+### Step 3: Scaffold Repo-Owned Gate Scripts
 
-Ask the owner whether to use the [Node starter pack](../assets/node/) (Node >= 20) or the repo's native tooling. For Node, copy both scripts into `scripts/` and tailor `trust-gates.example.json` as `trust-gates.json` (wire verification into CI where applicable) — or, when zero files may be added to `<target>`, run `node <trust-gates-skill-dir>/assets/node/run-gates.mjs --repo <target> --workspace <ext-dir>` directly (adding `--allow-empty-gates` only for ratchet-only use; see [gate rules §3](../references/gate-rules.md#3-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv2)).
+Ask the owner whether to use the [Node starter pack](../assets/node/) (Node >= 20) or the repo's native tooling. For Node, copy both scripts into `scripts/` and tailor `trust-gates.example.json` as `trust-gates.json` (wire verification into CI where applicable) — or, when zero files may be added to `<target>`, run `node <trust-gates-skill-dir>/assets/node/run-gates.mjs --repo <target> --workspace <ext-dir>` directly (adding `--allow-empty-gates` only when no `gates` array is declared; see [gate rules §3](../references/gate-rules.md#3-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv2)).
 
 1. Implement the ratchet check and tree hash in `scripts/gate-check.*` using the [gate rules](../references/gate-rules.md). Stop on invalid inputs or unauthorized gate changes. Unapproved weakening must exit `2`.
-2. In `scripts/verify.*`, run the ratchet check before the repo's L0/L1 gates. Fail on an empty run without an explicit override or on unexpected skipped tests. Emit a `trust-gates/receipt/v2` receipt with the tree hash, gate durations, and budgets. Keep `"receiptPath": null` for stdout-only, or point it to a gitignored path (e.g., `.trust-gates/receipt.json`) after adding that path to `.gitignore` (see [gate rules §3](../references/gate-rules.md#3-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv2)).
+2. In `scripts/verify.*`, run the ratchet check before the repo's L0/L1 gates. Fail closed on missing config, omitted `gates`, or unexpected skipped tests (allow explicit `"gates": []` for Day-0 empty repos, emitting `empty_gates: true`). Emit a `trust-gates/receipt/v2` receipt with the tree hash, gate durations, and budgets. Keep `"receiptPath": null` for stdout-only, or point it to a gitignored path (e.g., `.trust-gates/receipt.json`) after adding that path to `.gitignore` (see [gate rules §3](../references/gate-rules.md#3-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv2)).
 
-## Step 4: Red-Green Proof
+### Step 4: Red-Green Proof
 
 1. Run `scripts/verify.*` on the clean repo and record the green `working_tree_hash` receipt.
 2. Temporarily break one invariant and confirm `scripts/verify.*` fails non-zero.
 3. Temporarily inject one ratchet-weakening bypass (drop an assertion, hollow a gate guard, symlink a test, or add `.skip(` against a committed or disposable baseline) and confirm `scripts/gate-check.*` exits `2`.
 4. Restore clean state and re-run `scripts/verify.*` for the final receipt. *(In strict zero-footprint external mode, run step 2 against a disposable temp clone of `<target>`, and step 3 either on that clone or by temporarily weakening `<ext-dir>/trust-gates.json` against its locked baseline and restoring it, without touching `<target>` or `.git/`.)*
+
+## Path B: Day-0 Empty / Pre-Code Repos (`unborn HEAD` or Docs-Only)
+
+1. **Confirm initial boundaries & receipt location**: Agree on `receiptPath` (`null` for stdout-only, or a gitignored path) and whether to scaffold in-repo or use external `--workspace`. Do **not** invent placeholder or no-op commands (never add `true`, `echo ok`, or fake assertions just to fill `gates`).
+2. **Scaffold with explicit `"gates": []`**: Copy the starter scripts into `scripts/` (or keep them in an external `--workspace`) and write `trust-gates.json` with `{ "version": 1, "receiptPath": null, "gates": [] }` (adjusting `receiptPath` as chosen). Never omit the `gates` key — an omitted key fails closed.
+3. **Day-0 Red-Green Proof**:
+   1. Run `scripts/run-gates.mjs` on the clean Day-0 setup (passing `--human-approved` for the initial `gate_change` in-repo) and confirm `overall_status: "passed"`, `gates: []`, `empty_gates: true`, and a non-null `working_tree_hash` (on `unborn HEAD`, `base_ref: null`).
+   2. Verify the monotonic ratchet fails closed (`exit 2`) against a committed or disposable baseline (in-repo: temporarily deleting, symlinking, or corrupting `trust-gates.json`, or weakening a test file; external `--workspace`: temporarily writing invalid JSON to `<ext-dir>/trust-gates.json` against the locked baseline, since external symlinked configs fail path validation with `exit 1`).
+   3. Restore clean state and re-run verification to emit the final `trust-gates/receipt/v2` receipt (in external `--workspace` mode, the first valid run atomically seeds `trust-gates.baseline.json`).
+4. **Transition to L0/L1**: Once real source code and tests land, add the repo's actual L0/L1 commands to `gates[]` in a dedicated human-authorized `gate_change` (`--human-approved`), run the Path A invariant-break red-green proof, and lock them under the monotonic ratchet (in external `--workspace` mode, explicitly replace or remove the old empty `trust-gates.baseline.json` before the next valid run per [gate rules §3](../references/gate-rules.md#3-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv2) so the new L0/L1 gates are permanently locked — otherwise reverting to `[]` later will exit `0`). Once locked, removing them back to `[]` exits `2`.

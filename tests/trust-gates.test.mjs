@@ -204,7 +204,7 @@ describe('External --workspace zero-footprint mode', () => {
     assert.equal(git(repo, ['status', '--porcelain']), '');
   });
 
-  it('enforces external 0-gate fail-closed default vs --allow-empty-gates', () => {
+  it('enforces external missing-config/omitted-gates fail-closed vs explicit Day-0 empty gates', () => {
     const root = makeTempDir();
     const repo = initRepo(path.join(root, 'target'));
     const wsEmpty = path.join(root, 'ws-empty');
@@ -218,16 +218,31 @@ describe('External --workspace zero-footprint mode', () => {
     assert.equal(res.status, 0, res.stderr);
     assert.equal(res.json.overall_status, 'passed');
     assert.deepEqual(res.json.gates, []);
+    assert.equal(res.json.empty_gates, true);
     assert.equal(fs.existsSync(path.join(wsEmpty, 'trust-gates.baseline.json')), false);
 
+    // Omitted gates key still fails closed without --allow-empty-gates
+    const wsOmitted = path.join(root, 'ws-omitted');
+    writeJson(path.join(wsOmitted, 'trust-gates.json'), { version: 1, receiptPath: null });
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsOmitted, '--quiet']);
+    assert.equal(res.status, 1);
+    assert.match(res.json.config_error, /No gates field declared/i);
+    assert.equal(fs.existsSync(path.join(wsOmitted, 'trust-gates.baseline.json')), false);
+
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsOmitted, '--allow-empty-gates', '--quiet']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.empty_gates, true);
+    assert.equal(fs.existsSync(path.join(wsOmitted, 'trust-gates.baseline.json')), true);
+
+    // Explicit "gates": [] passes on Day 0 without --allow-empty-gates and seeds baseline
     const wsZeroGates = path.join(root, 'ws-zero');
     writeJson(path.join(wsZeroGates, 'trust-gates.json'), baseExternalConfig({ gates: [] }));
-    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsZeroGates, '--quiet']);
-    assert.equal(res.status, 1);
-    assert.equal(fs.existsSync(path.join(wsZeroGates, 'trust-gates.baseline.json')), false);
-
-    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsZeroGates, '--allow-empty-gates', '--quiet']);
+    res = runCli(RUN_GATES, ['--repo', repo, '--workspace', wsZeroGates]);
     assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.overall_status, 'passed');
+    assert.deepEqual(res.json.gates, []);
+    assert.equal(res.json.empty_gates, true);
+    assert.match(res.stderr, /0 command gates declared/i);
     assert.equal(fs.existsSync(path.join(wsZeroGates, 'trust-gates.baseline.json')), true);
   });
 });
@@ -781,5 +796,133 @@ describe('In-repo regression safety (--workspace omitted)', () => {
 
     // rollback playbook removed
     assert.equal(fs.existsSync(path.join(REPO_ROOT, 'skills/trust-gates/playbooks/rollback.md')), false);
+  });
+});
+
+describe('Day-0 empty-repository bootstrap', () => {
+  it('supports unborn HEAD bootstrap with explicit gates: [] and clean runs after commit', () => {
+    const root = makeTempDir();
+    const repo = path.join(root, 'unborn');
+    fs.mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-b', 'main']);
+    writeJson(path.join(repo, 'trust-gates.json'), { version: 1, receiptPath: null, gates: [] });
+
+    // Initial in-repo config requires explicit human approval (gate_change)
+    const unapproved = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(unapproved.status, 1);
+    assert.equal(unapproved.json.gate_change.detected, true);
+    assert.equal(unapproved.json.gate_change.human_approval_required, true);
+    assert.equal(unapproved.json.gate_weakening.detected, false);
+
+    // Bootstrap passes on unborn HEAD without --allow-empty-gates
+    const boot = runCli(RUN_GATES, ['--repo', repo, '--human-approved', '--quiet']);
+    assert.equal(boot.status, 0, boot.stderr);
+    assert.equal(boot.json.schema, 'trust-gates/receipt/v2');
+    assert.equal(boot.json.overall_status, 'passed');
+    assert.equal(boot.json.base_ref, null);
+    assert.match(boot.json.working_tree_hash, /^[0-9a-f]{16}$/);
+    assert.deepEqual(boot.json.gates, []);
+    assert.equal(boot.json.empty_gates, true);
+
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'chore: bootstrap Day-0 trust-gates']);
+
+    // Clean subsequent runs pass with neither --allow-empty-gates nor --human-approved
+    const clean = runCli(RUN_GATES, ['--repo', repo]);
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.equal(clean.json.overall_status, 'passed');
+    assert.equal(clean.json.empty_gates, true);
+    assert.match(clean.stderr, /0 command gates declared/i);
+  });
+
+  it('protects Day-0 README-only config, allows upgrading to real gates, and locks gates afterward', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'docs-only'), {
+      'README.md': '# demo\n',
+      'trust-gates.json': JSON.stringify({ version: 1, receiptPath: null, gates: [] }, null, 2),
+    });
+
+    const clean = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.equal(clean.json.empty_gates, true);
+
+    // Deleting, symlinking, or corrupting committed Day-0 config triggers exit 2
+    const cfgPath = path.join(repo, 'trust-gates.json');
+    fs.rmSync(cfgPath);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--quiet']).status, 2);
+
+    fs.symlinkSync(path.join(repo, 'README.md'), cfgPath);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--quiet']).status, 2);
+
+    fs.rmSync(cfgPath);
+    fs.writeFileSync(cfgPath, '{bad json', 'utf8');
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--quiet']).status, 2);
+
+    // Upgrading Day-0 gates: [] -> real L0 gate is non-weakening gate_change (not gate_weakening)
+    const realGate = { id: 'L0:check', command: 'node -e "process.exit(0)"', budgetMs: 5000 };
+    writeJson(cfgPath, { version: 1, receiptPath: null, gates: [realGate] });
+    const upgradeUnapproved = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(upgradeUnapproved.status, 1);
+    assert.equal(upgradeUnapproved.json.gate_weakening.detected, false);
+    assert.equal(upgradeUnapproved.json.gate_change.detected, true);
+
+    const upgradeApproved = runCli(RUN_GATES, ['--repo', repo, '--human-approved', '--quiet']);
+    assert.equal(upgradeApproved.status, 0, upgradeApproved.stderr);
+    assert.equal('empty_gates' in upgradeApproved.json, false);
+    assert.equal(upgradeApproved.json.gates.length, 1);
+
+    git(repo, ['add', 'trust-gates.json']);
+    git(repo, ['commit', '-m', 'chore: add L0 gate']);
+
+    // Once committed, emptying gates back to [] triggers gate_weakening exit 2
+    writeJson(cfgPath, { version: 1, receiptPath: null, gates: [] });
+    const dropBack = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(dropBack.status, 2);
+    assert.equal(dropBack.json.gate_weakening.detected, true);
+    assert.equal(dropBack.json.gate_weakening.violations.some(v => /removed gate "L0:check"/.test(v)), true);
+  });
+
+  it('locks promoted external Day-0 gates after explicit baseline re-lock', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'ext-day0'), { 'README.md': '# demo\n' });
+    const ws = path.join(root, 'ws');
+    const cfgPath = path.join(ws, 'trust-gates.json');
+    const baselinePath = path.join(ws, 'trust-gates.baseline.json');
+
+    writeJson(cfgPath, { version: 1, receiptPath: null, gates: [] });
+    const seed = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(seed.status, 0, seed.stderr);
+    assert.equal(seed.json.empty_gates, true);
+    assert.equal(fs.existsSync(baselinePath), true);
+
+    // Promote Day-0 external config to a real L0 gate and explicitly re-lock baseline
+    const realGate = { id: 'L0:check', command: 'node -e "process.exit(0)"', budgetMs: 5000 };
+    writeJson(cfgPath, { version: 1, receiptPath: null, gates: [realGate] });
+    fs.rmSync(baselinePath);
+    const promoted = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(promoted.status, 0, promoted.stderr);
+    assert.equal('empty_gates' in promoted.json, false);
+
+    // Dropping back to [] after re-lock must exit 2 (gate_weakening)
+    writeJson(cfgPath, { version: 1, receiptPath: null, gates: [] });
+    const dropBack = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--quiet']);
+    assert.equal(dropBack.status, 2);
+    assert.equal(dropBack.json.gate_weakening.detected, true);
+    assert.equal(dropBack.json.gate_weakening.violations.some(v => /removed gate "L0:check"/.test(v)), true);
+  });
+
+  it('keeps missing config and omitted gates field fail-closed in-repo', () => {
+    const root = makeTempDir();
+    const missingRepo = initRepo(path.join(root, 'missing-cfg'));
+    const missingRes = runCli(RUN_GATES, ['--repo', missingRepo, '--quiet']);
+    assert.equal(missingRes.status, 1);
+    assert.equal(missingRes.json.overall_status, 'failed');
+
+    const omittedRepo = initRepo(path.join(root, 'omitted-gates'), {
+      'trust-gates.json': JSON.stringify({ version: 1, receiptPath: null }, null, 2),
+    });
+    const omittedRes = runCli(RUN_GATES, ['--repo', omittedRepo, '--quiet']);
+    assert.equal(omittedRes.status, 1);
+    assert.match(omittedRes.json.config_error, /No gates field declared/i);
   });
 });
