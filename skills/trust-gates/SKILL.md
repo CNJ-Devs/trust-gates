@@ -34,5 +34,5 @@ Load the matching playbook plus [references/gate-rules.md](references/gate-rules
 ## Non-Negotiable Rules
 
 1. **Fresh tree-bound receipt**: Run configured gates after the final edit and bind the report to `working_tree_hash`.
-2. **Fail closed**: Reject an invalid `<repo>` or explicit `<base>`. Uncommitted checks default to `HEAD`. A 0-gate run requires an explicit diff-only override.
+2. **Fail closed**: Reject an invalid `<repo>` or explicit `<base>`. Uncommitted checks default to `HEAD`. Missing config or an omitted `gates` field fails closed without `--allow-empty-gates` (valid configs may declare explicit `"gates": []` for Day-0 empty repos).
 3. **Never bypass**: Never use `.skip(`, `.only(`, `@ts-ignore`, `--no-verify`, weakened assertions, or swapped commands to turn checks green.

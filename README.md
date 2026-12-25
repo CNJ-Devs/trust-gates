@@ -6,7 +6,7 @@ Inspired by [@poteto](https://x.com/poteto).
 
 ## What it does
 
-- **Bootstrap gates** — Define core invariants and set up fast, repo-native L0/L1 verification gates using your project's own tooling (in-repo or zero-footprint external workspace).
+- **Bootstrap gates** — Set up fast, repo-native L0/L1 verification gates for existing codebases or Day-0 empty/pre-code repos using your project's own tooling (in-repo or zero-footprint external workspace).
 - **Verify changes** — Run declared checks with latency budgets, fail closed on skipped-test fake greens, enforce a monotonic ratchet against test/CI/gate weakening, require explicit authorization for intentional gate changes, and emit a working-tree-bound receipt.
 - **Harden after failures** — Turn real bugs and regressions into minimal permanent gates proven red-to-green against the target fault.
 - **Prune bloat** — Track per-gate latency budgets, fix flaky checks, and run reverse ablation against a fault matrix so slow redundant checks can be removed safely.

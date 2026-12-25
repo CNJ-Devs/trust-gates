@@ -197,14 +197,19 @@ export function runTrustGates({
   }
 
   const declared = cfg?.gates ?? [];
+  const hasExplicitEmptyGates = cfg !== null && Array.isArray(cfg.gates) && cfg.gates.length === 0;
   let failed = Boolean(config_error);
-  if (!failed && declared.length === 0 && !allowEmptyGates) {
+  if (!failed && declared.length === 0 && !hasExplicitEmptyGates && !allowEmptyGates) {
     failed = true;
     const where = extCtx.externalMode ? extCtx.absWorkspace : resolvedDir;
     config_error = cfg === null
       ? `No ${extCtx.externalMode ? path.basename(extCtx.absConfig) : displayConfig} found in ${where}. Run bootstrap or pass --allow-empty-gates.`
-      : `No gates declared in ${displayConfig}. Add at least one gate command to avoid fake-green verification.`;
+      : `No gates field declared in ${displayConfig}. Declare "gates": [] for Day-0 empty repos, add gate commands, or pass --allow-empty-gates.`;
     emitErr(`[trust-gates] ${config_error}`);
+  }
+  const emptyGates = !failed && declared.length === 0;
+  if (emptyGates) {
+    emitErr(`[trust-gates] Note: 0 command gates declared${cfg ? ` in ${displayConfig}` : ''}; verified pre-flight and monotonic ratchet only.`);
   }
 
   // Lock the external baseline on first valid non-weakening run (never overwrites an existing baseline).
@@ -267,6 +272,7 @@ export function runTrustGates({
     ...wsField, overall_status: failed ? 'failed' : 'passed', mode,
     base_ref: post.base_ref, working_tree_hash: post.working_tree_hash,
     ...(post.error ? { error: post.error } : {}), ...(config_error ? { config_error } : (post.config_error ? { config_error: post.config_error } : {})),
+    ...(emptyGates ? { empty_gates: true } : {}),
     over_budget_gates: overBudgetGates, gate_change: post.gate_change,
     gate_weakening: post.gate_weakening, gates,
   }, streamLogsToStderr, { externalMode, realRepoDir });
