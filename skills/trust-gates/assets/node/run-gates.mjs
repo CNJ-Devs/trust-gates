@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   BASELINE_CONFIG_FILENAME, DEFAULT_CONFIG_PATH, checkExternalPathContainment, checkFileTypeIfExists,
-  checkInRepoReceiptPath, evaluateRepoGate, expandHomePath, findSymlinkInPath, isMainScript,
-  loadConfigFileStrict, loadRepoConfig, parseCommonCli, resolveExternalContext, resolveReceiptSetting,
+  checkInRepoReceiptPath, collectBaselineConfigPaths, evaluateRepoGate, expandHomePath, findSymlinkInPath,
+  isMainScript, loadChangeGatesStrict, loadConfigFileStrict, loadRepoConfig, normalizeCliPath, parseCommonCli,
+  pathsCollideCanonical, resolveChangeGatesAbsPath, resolveExternalContext, resolveReceiptSetting,
   validateReceiptPathValue, validateRepoAndBase,
 } from './gate-check.mjs';
 
@@ -109,15 +110,60 @@ function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false, {
   return receipt;
 }
 
+function executeGateList(declaredList, { realRepoDir, streamLogsToStderr, trackOverBudget = true, labelPrefix = '' }) {
+  const emitErr = msg => streamLogsToStderr && process.stderr.write(`${msg}\n`);
+  const [results, overBudget] = [[], []];
+  let failed = false;
+  for (let i = 0; i < declaredList.length; i += 1) {
+    const gate = declaredList[i];
+    emitErr(`\n=== [trust-gates] Running ${labelPrefix}${gate.id}: ${gate.command} ===`);
+    const t0 = Date.now();
+    // Configured gates can use shell pipelines and command chains.
+    const proc = spawnSync(gate.command, {
+      cwd: realRepoDir, shell: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024,
+    });
+    const duration_ms = Date.now() - t0;
+    // Forward both child streams to stderr to keep stdout a single JSON receipt.
+    if (streamLogsToStderr) {
+      if (proc.stdout) process.stderr.write(proc.stdout);
+      if (proc.stderr) process.stderr.write(proc.stderr);
+      if (proc.error) emitErr(`[trust-gates] Gate "${labelPrefix}${gate.id}" spawn error: ${proc.error.message}`);
+      if (proc.signal) emitErr(`[trust-gates] Gate "${labelPrefix}${gate.id}" terminated by signal: ${proc.signal}`);
+    }
+
+    const rawOk = !proc.error && !proc.signal && proc.status === 0;
+    const skipped = rawOk && !gate.allowSkipped && hasSkippedTestsOutput(proc.stdout, proc.stderr);
+    const passed = rawOk && !skipped;
+    const withinBudget = gate.budgetMs === undefined || duration_ms <= gate.budgetMs;
+    if (trackOverBudget && !withinBudget) overBudget.push(gate.id);
+
+    results.push({
+      id: gate.id, status: passed ? 'passed' : 'failed', duration_ms, exit_code: proc.status,
+      ...(gate.budgetMs !== undefined ? { budget_ms: gate.budgetMs, within_budget: withinBudget } : {}),
+      ...(skipped ? { fake_green_reason: 'skipped_tests_detected' } : {}),
+      ...(proc.signal ? { signal: proc.signal } : {}), ...(proc.error ? { error: proc.error.message } : {}),
+    });
+    if (!passed) {
+      failed = true;
+      for (const rem of declaredList.slice(i + 1)) {
+        results.push({ id: rem.id, status: 'skipped', duration_ms: 0, ...(rem.budgetMs !== undefined ? { budget_ms: rem.budgetMs } : {}) });
+      }
+      break;
+    }
+  }
+  return { results, overBudget, failed };
+}
+
 export function runTrustGates({
   repoDir = process.cwd(), baseRef = undefined, configPath = undefined, mode = 'uncommitted',
   humanApproved = false, receiptPath = undefined, allowEmptyGates = false, streamLogsToStderr = true,
   globalConfigPath = undefined, env = process.env, workspaceDir = undefined, baseConfigPath = undefined,
+  changeGatesPath = undefined, expectedChangeHash = undefined,
 } = {}) {
   const emitErr = msg => streamLogsToStderr && process.stderr.write(`${msg}\n`);
   const pre = evaluateRepoGate({
     repoDir, baseRef, configPath, mode, humanApproved, globalConfigPath, env,
-    workspaceDir, baseConfigPath,
+    workspaceDir, baseConfigPath, changeGatesPath, expectedChangeHash,
   });
   let effectiveReceipt = null;
   const externalMode = workspaceDir !== undefined;
@@ -157,6 +203,25 @@ export function runTrustGates({
       } catch (err) {
         combinedErr = `${combinedErr}; ${err instanceof Error ? err.message : String(err)}`;
       }
+      if (explicit && changeGatesPath !== undefined) {
+        try {
+          const absExplicit = path.isAbsolute(explicit) ? path.resolve(explicit) : path.resolve(pre.repo_dir, explicit);
+          let cgExtCtx = null;
+          if (externalMode) {
+            const wsAbs = pre.workspace_dir
+              ?? path.resolve(normalizeCliPath(workspaceDir, '--workspace', { allowTrailingSlash: true }));
+            cgExtCtx = { externalMode: true, absWorkspace: wsAbs };
+          }
+          const cgCand = resolveChangeGatesAbsPath(cachedRealRepoDir ?? pre.repo_dir, changeGatesPath, cgExtCtx);
+          if (pathsCollideCanonical(absExplicit, cgCand)) {
+            explicit = null;
+            combinedErr = `${combinedErr}; --receipt must not collide with --change-gates`;
+          }
+        } catch {
+          // Fail closed on receipt write if candidate paths cannot be normalized safely.
+          explicit = null;
+        }
+      }
     }
     return abort(`[trust-gates] ${combinedErr}`, { error: combinedErr }, explicit);
   }
@@ -188,12 +253,50 @@ export function runTrustGates({
     const msg = err instanceof Error ? err.message : String(err);
     return abort(`[trust-gates] Config error: ${msg}`, { error: msg }, null);
   }
+  const absReceipt = effectiveReceipt
+    ? (path.isAbsolute(effectiveReceipt) ? path.resolve(effectiveReceipt) : path.resolve(resolvedDir, effectiveReceipt))
+    : null;
+  let receiptCgCollisionErr = null;
+  if (absReceipt && changeGatesPath !== undefined) {
+    try {
+      const cgAbsGuard = resolveChangeGatesAbsPath(realRepoDir, changeGatesPath, extCtx);
+      if (pathsCollideCanonical(absReceipt, cgAbsGuard)) {
+        effectiveReceipt = null;
+        receiptCgCollisionErr = `--change-gates must not collide with receiptPath: ${cgAbsGuard}`;
+      }
+    } catch {
+      // Fail closed on receipt write if --change-gates cannot be normalized safely.
+      effectiveReceipt = null;
+    }
+  }
   if ((pre.gate_weakening.detected || pre.gate_change.human_approval_required) && !humanApproved) {
     const blocked_reason = `gate_${pre.gate_weakening.detected ? 'weakening' : 'change'} detected without explicit human authorization (--human-approved)`;
+    const cgErrParts = [pre.change_gates_error, receiptCgCollisionErr].filter(Boolean);
+    const cgErr = cgErrParts.length > 0 ? [...new Set(cgErrParts)].join('; ') : null;
     return abort(`[trust-gates] Blocked before executing gates: ${blocked_reason}`, {
       base_ref: pre.base_ref, working_tree_hash: pre.working_tree_hash, blocked_reason,
       ...(pre.config_error ? { config_error: pre.config_error } : {}),
+      ...(cgErr ? { change_gates_error: cgErr } : {}),
+      ...(pre.change_gates_hash ? { change_gates_hash: pre.change_gates_hash } : {}),
+      ...(pre.expected_change_hash ? { expected_change_hash: pre.expected_change_hash } : {}),
     });
+  }
+
+  let changeGates = null;
+  const baselineAbsPaths = collectBaselineConfigPaths(realRepoDir, configPath, extCtx);
+  if (changeGatesPath !== undefined || expectedChangeHash !== undefined) {
+    try {
+      changeGates = loadChangeGatesStrict({
+        realRepoDir, changeGatesPath, expectedChangeHash, extCtx, baselineAbsPaths, receiptAbsPath: absReceipt,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return abort(`[trust-gates] ${msg}`, {
+        base_ref: pre.base_ref, working_tree_hash: pre.working_tree_hash, error: msg,
+        ...(err?.actualHash ? { change_gates_hash: err.actualHash } : {}),
+        ...(err?.expectedHash ? { expected_change_hash: err.expectedHash } : {}),
+      });
+    }
   }
 
   const declared = cfg?.gates ?? [];
@@ -222,41 +325,27 @@ export function runTrustGates({
     }
   }
 
-  const [gates, overBudgetGates] = [[], []];
-  for (let i = 0; !failed && i < declared.length; i += 1) {
-    const gate = declared[i];
-    emitErr(`\n=== [trust-gates] Running ${gate.id}: ${gate.command} ===`);
-    const t0 = Date.now();
-    // Configured gates can use shell pipelines and command chains.
-    const proc = spawnSync(gate.command, {
-      cwd: realRepoDir, shell: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024,
-    });
-    const duration_ms = Date.now() - t0;
-    // Forward both child streams to stderr to keep stdout a single JSON receipt.
-    if (streamLogsToStderr) {
-      if (proc.stdout) process.stderr.write(proc.stdout);
-      if (proc.stderr) process.stderr.write(proc.stderr);
-      if (proc.error) emitErr(`[trust-gates] Gate "${gate.id}" spawn error: ${proc.error.message}`);
-      if (proc.signal) emitErr(`[trust-gates] Gate "${gate.id}" terminated by signal: ${proc.signal}`);
-    }
+  let [gates, overBudgetGates] = [[], []];
+  if (!failed && declared.length > 0) {
+    const baseRun = executeGateList(declared, { realRepoDir, streamLogsToStderr, trackOverBudget: true });
+    gates = baseRun.results;
+    overBudgetGates = baseRun.overBudget;
+    if (baseRun.failed) failed = true;
+  }
 
-    const rawOk = !proc.error && !proc.signal && proc.status === 0;
-    const skipped = rawOk && !gate.allowSkipped && hasSkippedTestsOutput(proc.stdout, proc.stderr);
-    const passed = rawOk && !skipped;
-    const withinBudget = gate.budgetMs === undefined || duration_ms <= gate.budgetMs;
-    if (!withinBudget) overBudgetGates.push(gate.id);
-
-    gates.push({
-      id: gate.id, status: passed ? 'passed' : 'failed', duration_ms, exit_code: proc.status,
-      ...(gate.budgetMs !== undefined ? { budget_ms: gate.budgetMs, within_budget: withinBudget } : {}),
-      ...(skipped ? { fake_green_reason: 'skipped_tests_detected' } : {}),
-      ...(proc.signal ? { signal: proc.signal } : {}), ...(proc.error ? { error: proc.error.message } : {}),
-    });
-    if (!passed) {
-      failed = true;
-      for (const rem of declared.slice(i + 1)) {
-        gates.push({ id: rem.id, status: 'skipped', duration_ms: 0, ...(rem.budgetMs !== undefined ? { budget_ms: rem.budgetMs } : {}) });
-      }
+  let changeGateResults = null;
+  if (changeGates !== null) {
+    if (!failed) {
+      const cgRun = executeGateList(changeGates.cfg.gates, {
+        realRepoDir, streamLogsToStderr, trackOverBudget: false, labelPrefix: '[change] ',
+      });
+      changeGateResults = cgRun.results;
+      if (cgRun.failed) failed = true;
+    } else {
+      changeGateResults = changeGates.cfg.gates.map(rem => ({
+        id: rem.id, status: 'skipped', duration_ms: 0,
+        ...(rem.budgetMs !== undefined ? { budget_ms: rem.budgetMs } : {}),
+      }));
     }
   }
 
@@ -265,23 +354,40 @@ export function runTrustGates({
     repoDir: resolvedDir, baseRef, configPath, mode, humanApproved, globalConfigPath, env,
     workspaceDir, baseConfigPath,
   });
+  let postError = post.error ?? null;
+  if (changeGates !== null) {
+    try {
+      loadChangeGatesStrict({
+        realRepoDir, changeGatesPath, expectedChangeHash: changeGates.hash, extCtx, baselineAbsPaths, receiptAbsPath: absReceipt,
+      });
+    } catch (err) {
+      const mutMsg = `change_gates_mutated_during_run: ${err instanceof Error ? err.message : String(err)}`;
+      postError = postError ? `${postError}; ${mutMsg}` : mutMsg;
+      failed = true;
+    }
+  }
   if (post.error || post.config_error || (!humanApproved && (post.gate_weakening.detected || post.gate_change.human_approval_required))) {
     failed = true;
   }
   return finalizeReceipt(effectiveReceipt, resolvedDir, {
     ...wsField, overall_status: failed ? 'failed' : 'passed', mode,
     base_ref: post.base_ref, working_tree_hash: post.working_tree_hash,
-    ...(post.error ? { error: post.error } : {}), ...(config_error ? { config_error } : (post.config_error ? { config_error: post.config_error } : {})),
+    ...(postError ? { error: postError } : {}), ...(config_error ? { config_error } : (post.config_error ? { config_error: post.config_error } : {})),
     ...(emptyGates ? { empty_gates: true } : {}),
     over_budget_gates: overBudgetGates, gate_change: post.gate_change,
     gate_weakening: post.gate_weakening, gates,
+    ...(changeGates !== null ? {
+      change_gates_hash: changeGates.hash,
+      ...(changeGates.expectedHash !== null ? { expected_change_hash: changeGates.expectedHash } : {}),
+      change_gates: changeGateResults,
+    } : {}),
   }, streamLogsToStderr, { externalMode, realRepoDir });
 }
 
 const USAGE = `Usage: run-gates.mjs [options]
   --repo <dir> --base <ref> --mode <uncommitted|branch> --branch --config <path>
-  --workspace <dir> --base-config <path> --receipt <path> --human-approved
-  --allow-empty-gates --quiet -h|--help
+  --workspace <dir> --base-config <path> --change-gates <path> --expected-change-hash <16-hex>
+  --receipt <path> --human-approved --allow-empty-gates --quiet -h|--help
 `;
 
 function main() {
@@ -293,6 +399,7 @@ function main() {
   const receipt = runTrustGates({
     repoDir: v.repo, baseRef: v.base, configPath: v.config, mode: v.mode, receiptPath: v.receipt,
     workspaceDir: v.workspace, baseConfigPath: v['base-config'],
+    changeGatesPath: v['change-gates'], expectedChangeHash: v['expected-change-hash'],
     humanApproved: v['human-approved'],
     allowEmptyGates: v['allow-empty-gates'], streamLogsToStderr: !v.quiet,
   });

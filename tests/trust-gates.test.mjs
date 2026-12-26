@@ -926,3 +926,388 @@ describe('Day-0 empty-repository bootstrap', () => {
     assert.match(omittedRes.json.config_error, /No gates field declared/i);
   });
 });
+
+describe('Per-change acceptance gates (--change-gates, --expected-change-hash)', () => {
+  function changeGatesConfig(gates, extra = {}) {
+    return { version: 1, gates, ...extra };
+  }
+
+  it('validates hash via gate-check, runs baseline + change gates in one receipt, and omits keys when unused', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'in-repo-cg'), {
+      '.gitignore': '.trust-gates/\n',
+      'trust-gates.json': JSON.stringify(baseExternalConfig(), null, 2),
+    });
+    const cgRel = '.trust-gates/change-gates.json';
+    writeJson(path.join(repo, cgRel), changeGatesConfig([
+      { id: 'CHG:happy', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+      { id: 'CHG:edge', command: 'node -e "process.stdout.write(\'edge ok\\n\')"', budgetMs: 5000 },
+    ]));
+
+    // Omitting --change-gates keeps receipt schema identical (zero change_gates* keys)
+    const plain = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.equal('change_gates' in plain.json, false);
+    assert.equal('change_gates_hash' in plain.json, false);
+    assert.equal('expected_change_hash' in plain.json, false);
+
+    // gate-check validates and returns 16-hex change_gates_hash + count
+    const gc = runCli(GATE_CHECK, ['--repo', repo, '--change-gates', cgRel]);
+    assert.equal(gc.status, 0, gc.stderr);
+    assert.match(gc.json.change_gates_hash, /^[0-9a-f]{16}$/);
+    assert.equal(gc.json.change_gates_count, 2);
+    assert.equal('expected_change_hash' in gc.json, false);
+
+    const gcLocked = runCli(GATE_CHECK, ['--repo', repo, '--change-gates', cgRel, '--expected-change-hash', gc.json.change_gates_hash]);
+    assert.equal(gcLocked.status, 0, gcLocked.stderr);
+    assert.equal(gcLocked.json.expected_change_hash, gc.json.change_gates_hash);
+
+    // run-gates runs baseline + locked change gates in one unified receipt
+    const run = runCli(RUN_GATES, ['--repo', repo, '--change-gates', cgRel, '--expected-change-hash', gc.json.change_gates_hash, '--quiet']);
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.json.schema, 'trust-gates/receipt/v2');
+    assert.equal(run.json.overall_status, 'passed');
+    assert.equal(run.json.change_gates_hash, gc.json.change_gates_hash);
+    assert.equal(run.json.expected_change_hash, gc.json.change_gates_hash);
+    assert.equal(run.json.gates.length, 2);
+    assert.equal(run.json.change_gates.length, 2);
+    assert.deepEqual(run.json.change_gates.map(g => g.status), ['passed', 'passed']);
+    assert.equal(run.json.gate_weakening.detected, false);
+    assert.equal(run.json.gate_change.detected, false);
+  });
+
+  it('supports Day-0 empty baseline and --branch mode with gitignored --change-gates', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'day0-cg'), {
+      '.gitignore': '.trust-gates/\n',
+      'trust-gates.json': JSON.stringify({ version: 1, receiptPath: null, gates: [] }, null, 2),
+      'app.js': 'export const v = 1;\n',
+    });
+    git(repo, ['checkout', '-b', 'feat/x']);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2;\n', 'utf8');
+    git(repo, ['add', 'app.js']);
+    git(repo, ['commit', '-m', 'feat: bump v']);
+
+    const cgRel = '.trust-gates/change-gates.json';
+    writeJson(path.join(repo, cgRel), changeGatesConfig([
+      { id: 'CHG:v2', command: 'node -e "const fs=require(\'node:fs\'); if(!fs.readFileSync(\'app.js\',\'utf8\').includes(\'v = 2\')) process.exit(1)"', budgetMs: 5000 },
+    ]));
+
+    const res = runCli(RUN_GATES, ['--repo', repo, '--branch', '--base', 'main', '--change-gates', cgRel, '--quiet']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.overall_status, 'passed');
+    assert.equal(res.json.empty_gates, true);
+    assert.deepEqual(res.json.gates, []);
+    assert.deepEqual(res.json.change_gates.map(g => [g.id, g.status]), [['CHG:v2', 'passed']]);
+  });
+
+  it('preserves zero-footprint external --workspace mode and blocks baseline collisions', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'ext-cg-target'), { 'app.js': 'export const x = 1;\n' });
+    const ws = path.join(root, 'ext-ws');
+    writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig());
+    const baselinePath = path.join(ws, 'trust-gates.baseline.json');
+    const explicitBase = writeJson(path.join(ws, 'base-ref.json'), baseExternalConfig());
+    writeJson(path.join(ws, 'change-gates.json'), changeGatesConfig([
+      { id: 'CHG:ext', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+    ]));
+
+    const gitBefore = snapshotDir(path.join(repo, '.git'));
+    const res = runCli(RUN_GATES, [
+      '--repo', repo, '--workspace', ws, '--base-config', explicitBase, '--change-gates', 'change-gates.json', '--quiet',
+    ]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.json.overall_status, 'passed');
+    assert.deepEqual(res.json.change_gates.map(g => g.status), ['passed']);
+    assert.deepEqual(snapshotDir(path.join(repo, '.git')), gitBefore);
+    assert.deepEqual(fs.readdirSync(repo).sort(), ['.git', 'app.js']);
+
+    // Baseline seeded ONLY baseline config (no change gates mixed in)
+    const runSeed = runCli(RUN_GATES, [
+      '--repo', repo, '--workspace', path.join(root, 'ext-ws-seed'), '--change-gates', path.join(ws, 'change-gates.json'), '--quiet',
+    ]);
+    assert.equal(runSeed.status, 1); // missing baseline trust-gates.json in ext-ws-seed
+    const ws2 = path.join(root, 'ext-ws-seed2');
+    writeJson(path.join(ws2, 'trust-gates.json'), baseExternalConfig());
+    writeJson(path.join(ws2, 'change-gates.json'), changeGatesConfig([
+      { id: 'CHG:only-change', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+    ]));
+    const seeded = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws2, '--change-gates', 'change-gates.json', '--quiet']);
+    assert.equal(seeded.status, 0, seeded.stderr);
+    const seededBaseline = JSON.parse(fs.readFileSync(path.join(ws2, 'trust-gates.baseline.json'), 'utf8'));
+    assert.deepEqual(seededBaseline.gates.map(g => g.id), ['L0:check', 'L1:smoke']);
+
+    // Reject --change-gates inside target repo, .git/, or colliding with baseline/base-config/receiptPath
+    const targetFile = path.join(repo, 'cg-in-target.json');
+    writeJson(targetFile, changeGatesConfig([{ id: 'CHG:bad', command: 'true' }]));
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--change-gates', targetFile, '--quiet']).status, 1);
+    const gitFile = path.join(repo, '.git', 'cg.json');
+    writeJson(gitFile, changeGatesConfig([{ id: 'CHG:bad', command: 'true' }]));
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--change-gates', gitFile, '--quiet']).status, 1);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--change-gates', 'trust-gates.json', '--quiet']).status, 1);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--base-config', explicitBase, '--change-gates', explicitBase, '--quiet']).status, 1);
+    writeJson(baselinePath, baseExternalConfig());
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--change-gates', baselinePath, '--quiet']).status, 1);
+
+    // Reject external receiptPath colliding with --change-gates without overwriting change-gates.json
+    const extCgAbs = path.join(ws, 'change-gates.json');
+    const extCgBefore = fs.readFileSync(extCgAbs, 'utf8');
+    const extCol = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws, '--change-gates', 'change-gates.json', '--receipt', 'change-gates.json', '--quiet']);
+    assert.equal(extCol.status, 1);
+    assert.match(extCol.json.error, /must not collide with receiptPath/);
+    assert.equal(fs.readFileSync(extCgAbs, 'utf8'), extCgBefore);
+  });
+
+  it('enforces hash lock, detects mid-run mutation, blocks skipped fake greens, and fail-fast skips remaining gates', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'tamper-cg'), {
+      '.gitignore': '.trust-gates/\n',
+      'trust-gates.json': JSON.stringify(baseExternalConfig(), null, 2),
+    });
+    const marker = path.join(root, 'should-not-exist');
+    const sideEffectScript = path.join(root, 'side-effect.mjs');
+    fs.writeFileSync(sideEffectScript, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(marker)}, 'ran');\n`, 'utf8');
+    const cgRel = '.trust-gates/change-gates.json';
+    const cgAbs = writeJson(path.join(repo, cgRel), changeGatesConfig([
+      { id: 'CHG:side-effect', command: `node ${JSON.stringify(sideEffectScript)}`, budgetMs: 5000 },
+    ]));
+
+    // Hash mismatch stops BEFORE running any gate — even with --human-approved
+    const wrongHash = '0123456789abcdef';
+    const mismatch = runCli(RUN_GATES, [
+      '--repo', repo, '--change-gates', cgRel, '--expected-change-hash', wrongHash, '--human-approved', '--quiet',
+    ]);
+    assert.equal(mismatch.status, 1);
+    assert.equal(mismatch.json.overall_status, 'failed');
+    assert.match(mismatch.json.error, /change_gates_hash_mismatch/);
+    assert.equal(mismatch.json.expected_change_hash, wrongHash);
+    assert.match(mismatch.json.change_gates_hash, /^[0-9a-f]{16}$/);
+    assert.equal(fs.existsSync(marker), false);
+
+    // Orphan or malformed --expected-change-hash fails closed
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--expected-change-hash', wrongHash, '--quiet']).status, 1);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--change-gates', cgRel, '--expected-change-hash', 'BADHASH', '--quiet']).status, 1);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--expected-change-hash', wrongHash]).status, 1);
+
+    // Mid-run mutation of change-gates.json fails post-flight
+    const mutateScript = path.join(root, 'mutate-cg.mjs');
+    fs.writeFileSync(mutateScript, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(cgAbs)}, fs.readFileSync(${JSON.stringify(cgAbs)}, 'utf8') + ' ');\n`, 'utf8');
+    writeJson(cgAbs, changeGatesConfig([
+      { id: 'CHG:mutate', command: `node ${JSON.stringify(mutateScript)}`, budgetMs: 5000 },
+    ]));
+    const mutated = runCli(RUN_GATES, ['--repo', repo, '--change-gates', cgRel, '--quiet']);
+    assert.equal(fs.readFileSync(cgAbs, 'utf8').endsWith(' '), true);
+    assert.equal(mutated.status, 1);
+    assert.equal(mutated.json.overall_status, 'failed');
+    assert.equal(mutated.json.change_gates[0].status, 'passed');
+    assert.match(mutated.json.error, /change_gates_mutated_during_run/);
+
+    // Unexpected skipped test output inside change gate triggers fake_green_reason
+    writeJson(cgAbs, changeGatesConfig([
+      { id: 'CHG:skip', command: 'node -e "console.log(\'# skipped 1\')"', budgetMs: 5000 },
+      { id: 'CHG:after-skip', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+    ]));
+    const skipped = runCli(RUN_GATES, ['--repo', repo, '--change-gates', cgRel, '--quiet']);
+    assert.equal(skipped.status, 1);
+    assert.equal(skipped.json.change_gates[0].status, 'failed');
+    assert.equal(skipped.json.change_gates[0].fake_green_reason, 'skipped_tests_detected');
+    assert.equal(skipped.json.change_gates[1].status, 'skipped');
+
+    // Failing baseline gate skips all change gates
+    const repoFailBase = initRepo(path.join(root, 'base-fail-cg'), {
+      '.gitignore': '.trust-gates/\n',
+      'trust-gates.json': JSON.stringify({
+        version: 1, receiptPath: null,
+        gates: [{ id: 'L0:fail', command: 'node -e "process.exit(1)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    const cg2 = '.trust-gates/change-gates.json';
+    writeJson(path.join(repoFailBase, cg2), changeGatesConfig([
+      { id: 'CHG:never-runs', command: `node ${JSON.stringify(sideEffectScript)}`, budgetMs: 5000 },
+    ]));
+    const baseFailed = runCli(RUN_GATES, ['--repo', repoFailBase, '--change-gates', cg2, '--quiet']);
+    assert.equal(baseFailed.status, 1);
+    assert.equal(baseFailed.json.gates[0].status, 'failed');
+    assert.equal(baseFailed.json.change_gates[0].status, 'skipped');
+    assert.equal(fs.existsSync(marker), false);
+  });
+
+  it('rejects unsafe paths, invalid schemas, and allows an external absolute file in in-repo mode', () => {
+    const root = makeTempDir();
+    const repo = initRepo(path.join(root, 'hygiene-cg'), {
+      '.gitignore': '.trust-gates/\n',
+      'trust-gates.json': JSON.stringify(baseExternalConfig(), null, 2),
+      'tracked.json': JSON.stringify(changeGatesConfig([{ id: 'CHG:t', command: 'true' }]), null, 2),
+    });
+
+    // External absolute path outside repo succeeds in in-repo mode
+    const extFile = writeJson(path.join(root, 'outside-cg.json'), changeGatesConfig([
+      { id: 'CHG:outside', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+    ]));
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--change-gates', extFile, '--quiet']).status, 0);
+
+    // Missing, directory, leaf symlink, ancestor symlink
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', '.trust-gates/missing.json']).status, 1);
+    const dirPath = path.join(repo, '.trust-gates', 'dir.json');
+    fs.mkdirSync(dirPath, { recursive: true });
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', '.trust-gates/dir.json']).status, 1);
+    const leafSym = path.join(repo, '.trust-gates', 'leaf.json');
+    fs.symlinkSync(extFile, leafSym);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', '.trust-gates/leaf.json']).status, 1);
+    const realSub = path.join(root, 'real-sub');
+    writeJson(path.join(realSub, 'cg.json'), changeGatesConfig([{ id: 'CHG:s', command: 'true' }]));
+    const symAnc = path.join(repo, '.trust-gates', 'sym-anc');
+    fs.symlinkSync(realSub, symAnc);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', '.trust-gates/sym-anc/cg.json']).status, 1);
+
+    // FIFO rejected without hanging
+    if (process.platform !== 'win32') {
+      const fifoPath = path.join(repo, '.trust-gates', 'cg.fifo');
+      spawnSync('mkfifo', [fifoPath]);
+      if (fs.existsSync(fifoPath)) {
+        assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', '.trust-gates/cg.fifo']).status, 1);
+      }
+    }
+
+    // Tracked, unignored, .git/, and linked-worktree gitdir rejected
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', 'tracked.json']).status, 1);
+    writeJson(path.join(repo, 'unignored.json'), changeGatesConfig([{ id: 'CHG:u', command: 'true' }]));
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', 'unignored.json']).status, 1);
+    const inGit = writeJson(path.join(repo, '.git', 'cg.json'), changeGatesConfig([{ id: 'CHG:g', command: 'true' }]));
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', inGit]).status, 1);
+
+    const wtDir = path.join(root, 'linked-wt');
+    git(repo, ['worktree', 'add', '-b', 'wt-cg', wtDir]);
+    const wtGitDir = git(wtDir, ['rev-parse', '--absolute-git-dir']);
+    const wtGitFile = writeJson(path.join(wtGitDir, 'cg.json'), changeGatesConfig([{ id: 'CHG:wt', command: 'true' }]));
+    assert.equal(runCli(GATE_CHECK, ['--repo', wtDir, '--change-gates', wtGitFile]).status, 1);
+    const wtReceiptPath = path.join(wtGitDir, 'receipt.json');
+    const wtReceiptRes = runCli(RUN_GATES, ['--repo', wtDir, '--config', path.join(repo, 'trust-gates.json'), '--receipt', wtReceiptPath, '--allow-empty-gates', '--quiet']);
+    assert.equal(wtReceiptRes.status, 1);
+    assert.match(wtReceiptRes.json.error, /Git metadata/);
+    assert.equal(fs.existsSync(wtReceiptPath), false);
+
+    // Invalid schemas rejected
+    const badSchemas = [
+      { version: 2, gates: [{ id: 'CHG:v', command: 'true' }] },
+      { version: 1, gates: [] },
+      { version: 1, receiptPath: null, gates: [{ id: 'CHG:k', command: 'true' }] },
+      { version: 1, gates: [{ id: 'CHG:dup', command: 'true' }, { id: 'CHG:dup', command: 'true' }] },
+      { version: 1, gates: [{ id: 'CHG:b', command: 'true', budgetMs: 0 }] },
+      { version: 1, gates: [{ id: 'CHG:a', command: 'true', allowSkipped: 'yes' }] },
+    ];
+    for (const [idx, bad] of badSchemas.entries()) {
+      const p = path.join(repo, '.trust-gates', `bad-${idx}.json`);
+      writeJson(p, bad);
+      assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', `.trust-gates/bad-${idx}.json`]).status, 1, `bad schema ${idx}`);
+    }
+    // Colliding with in-repo baseline trust-gates.json fails closed
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--change-gates', 'trust-gates.json']).status, 1);
+
+    // Colliding with in-repo --receipt (or config receiptPath) fails closed without overwriting change-gates.json
+    const inRepoCgRel = '.trust-gates/change-gates.json';
+    const inRepoCgAbs = writeJson(path.join(repo, inRepoCgRel), changeGatesConfig([{ id: 'CHG:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 }]));
+    const inRepoCgBefore = fs.readFileSync(inRepoCgAbs, 'utf8');
+    const colCli = runCli(RUN_GATES, ['--repo', repo, '--change-gates', inRepoCgRel, '--receipt', inRepoCgRel, '--quiet']);
+    assert.equal(colCli.status, 1);
+    assert.match(colCli.json.error, /must not collide with receiptPath/);
+    assert.equal(fs.readFileSync(inRepoCgAbs, 'utf8'), inRepoCgBefore);
+    const repoCfgReceiptCol = initRepo(path.join(root, 'cfg-receipt-col'), {
+      '.gitignore': '.trust-gates/\n',
+      'trust-gates.json': JSON.stringify({ ...baseExternalConfig(), receiptPath: inRepoCgRel }, null, 2),
+    });
+    const colCfgCgAbs = writeJson(path.join(repoCfgReceiptCol, inRepoCgRel), changeGatesConfig([{ id: 'CHG:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 }]));
+    const colCfgCgBefore = fs.readFileSync(colCfgCgAbs, 'utf8');
+    const colCfgRes = runCli(RUN_GATES, ['--repo', repoCfgReceiptCol, '--change-gates', inRepoCgRel, '--quiet']);
+    assert.equal(colCfgRes.status, 1);
+    assert.match(colCfgRes.json.error, /must not collide with receiptPath/);
+    assert.equal(fs.readFileSync(colCfgCgAbs, 'utf8'), colCfgCgBefore);
+  });
+
+  it('preserves baseline fail-closed, gate_weakening exit 2 precedence, and baseline-only budget tracking', () => {
+    const root = makeTempDir();
+    // Missing baseline trust-gates.json still fails closed even with valid --change-gates
+    const noBase = initRepo(path.join(root, 'no-base-cg'), { '.gitignore': '.trust-gates/\n' });
+    writeJson(path.join(noBase, '.trust-gates', 'change-gates.json'), changeGatesConfig([
+      { id: 'CHG:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+    ]));
+    const noBaseRes = runCli(RUN_GATES, ['--repo', noBase, '--change-gates', '.trust-gates/change-gates.json', '--quiet']);
+    assert.equal(noBaseRes.status, 1);
+    assert.match(noBaseRes.json.config_error, /No trust-gates\.json found/i);
+    assert.equal(noBaseRes.json.change_gates[0].status, 'skipped');
+
+    // Unapproved baseline gate_weakening exits 2 even when --change-gates is missing/invalid
+    const weakRepo = initRepo(path.join(root, 'weak-cg'), {
+      '.gitignore': '.trust-gates/\n',
+      'trust-gates.json': JSON.stringify(baseExternalConfig(), null, 2),
+      'tests/sample.test.mjs': 'assert(1 === 1);\nassert(2 === 2);\n',
+    });
+    fs.writeFileSync(path.join(weakRepo, 'tests/sample.test.mjs'), 'assert(1 === 1);\n', 'utf8');
+    const weakCgRel = '.trust-gates/weak-cg.json';
+    const weakCgAbs = writeJson(path.join(weakRepo, weakCgRel), changeGatesConfig([{ id: 'CHG:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 }]));
+    const weakCgBefore = fs.readFileSync(weakCgAbs, 'utf8');
+    const gcWeak = runCli(GATE_CHECK, ['--repo', weakRepo, '--change-gates', '.trust-gates/nonexistent.json']);
+    assert.equal(gcWeak.status, 2);
+    assert.equal(gcWeak.json.gate_weakening.detected, true);
+    assert.ok(gcWeak.json.change_gates_error);
+    const runWeak = runCli(RUN_GATES, ['--repo', weakRepo, '--change-gates', '.trust-gates/nonexistent.json', '--quiet']);
+    assert.equal(runWeak.status, 2);
+    assert.equal(runWeak.json.gate_weakening.detected, true);
+    assert.ok(runWeak.json.change_gates_error);
+    // Unapproved baseline weakening with colliding --receipt preserves exit 2 AND never overwrites change-gates.json
+    const runWeakCol = runCli(RUN_GATES, ['--repo', weakRepo, '--change-gates', weakCgRel, '--receipt', weakCgRel, '--quiet']);
+    assert.equal(runWeakCol.status, 2);
+    assert.equal(runWeakCol.json.gate_weakening.detected, true);
+    assert.match(runWeakCol.json.change_gates_error, /must not collide with receiptPath/);
+    assert.equal(fs.readFileSync(weakCgAbs, 'utf8'), weakCgBefore);
+    // Simultaneous invalid change-gates.json + colliding CLI --receipt preserves exit 2, reports both diagnostics, and leaves file untouched
+    const badWeakCgRel = '.trust-gates/bad-weak-cg.json';
+    const badWeakCgAbs = writeJson(path.join(weakRepo, badWeakCgRel), { version: 1, gates: [] });
+    const badWeakCgBefore = fs.readFileSync(badWeakCgAbs, 'utf8');
+    const runWeakBoth = runCli(RUN_GATES, ['--repo', weakRepo, '--change-gates', badWeakCgRel, '--receipt', badWeakCgRel, '--quiet']);
+    assert.equal(runWeakBoth.status, 2);
+    assert.equal(runWeakBoth.json.gate_weakening.detected, true);
+    assert.match(runWeakBoth.json.change_gates_error, /non-empty array/);
+    assert.match(runWeakBoth.json.change_gates_error, /must not collide with receiptPath/);
+    assert.equal(fs.readFileSync(badWeakCgAbs, 'utf8'), badWeakCgBefore);
+
+    // pre.error aborts from a different CWD and when resolveExternalContext throws must never overwrite change-gates.json
+    const otherCwd = makeTempDir('tg-other-cwd-');
+    const diffCwdBadBase = spawnSync(process.execPath, [
+      RUN_GATES, '--repo', weakRepo, '--base', 'nonexistent-ref',
+      '--change-gates', weakCgRel, '--receipt', weakCgRel, '--quiet',
+    ], { cwd: otherCwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    assert.equal(diffCwdBadBase.status, 1);
+    assert.match(JSON.parse(diffCwdBadBase.stdout).error, /must not collide with --change-gates/);
+    assert.equal(fs.readFileSync(weakCgAbs, 'utf8'), weakCgBefore);
+
+    const extErrWs = path.join(root, 'ext-pre-err-ws');
+    const extErrCgAbs = writeJson(path.join(extErrWs, 'change-gates.json'), changeGatesConfig([
+      { id: 'CHG:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+    ]));
+    const extErrCgBefore = fs.readFileSync(extErrCgAbs, 'utf8');
+    const extPreErr = runCli(RUN_GATES, [
+      '--repo', weakRepo, '--workspace', extErrWs,
+      '--base-config', path.join(extErrWs, 'missing-base.json'),
+      '--change-gates', 'change-gates.json', '--receipt', extErrCgAbs, '--quiet',
+    ]);
+    assert.equal(extPreErr.status, 1);
+    assert.match(extPreErr.json.error, /must not collide with --change-gates/);
+    assert.equal(fs.readFileSync(extErrCgAbs, 'utf8'), extErrCgBefore);
+
+    // Slow change gate sets within_budget: false on change_gates[] without polluting over_budget_gates / prune_recommended
+    const slowRepo = initRepo(path.join(root, 'slow-cg'), {
+      '.gitignore': '.trust-gates/\n',
+      'trust-gates.json': JSON.stringify(baseExternalConfig(), null, 2),
+    });
+    const slowCg = '.trust-gates/change-gates.json';
+    writeJson(path.join(slowRepo, slowCg), changeGatesConfig([
+      { id: 'CHG:slow', command: 'node -e "const end = Date.now() + 25; while (Date.now() < end) {}"', budgetMs: 1 },
+    ]));
+    const slowRes = runCli(RUN_GATES, ['--repo', slowRepo, '--change-gates', slowCg, '--quiet']);
+    assert.equal(slowRes.status, 0, slowRes.stderr);
+    assert.equal(slowRes.json.change_gates[0].within_budget, false);
+    assert.deepEqual(slowRes.json.over_budget_gates, []);
+    assert.equal(slowRes.json.prune_recommended, false);
+  });
+});

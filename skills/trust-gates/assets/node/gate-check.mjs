@@ -12,7 +12,9 @@ export const BASELINE_CONFIG_FILENAME = 'trust-gates.baseline.json';
 export const RECEIPT_ENV_VAR = 'TRUST_GATES_RECEIPT_PATH';
 export const VALID_MODES = new Set(['uncommitted', 'branch']);
 const CONFIG_ALLOWED_KEYS = new Set(['version', 'receiptPath', 'gates']);
+const CHANGE_GATES_ALLOWED_KEYS = new Set(['version', 'gates']);
 const OVERRIDE_ALLOWED_KEYS = new Set(['version', 'receiptPath']);
+const HASH16_RE = /^[0-9a-f]{16}$/;
 
 const TEST_FILE_RE = /(?:(^|\/)(tests?|__tests__|e2e|spec|specs)\/.*|\.(test|spec)\.[^/]+$)/i;
 const GATE_FILE_RE =
@@ -115,6 +117,7 @@ export function parseCommonCli(usage, extraOptions = {}) {
         repo: { type: 'string', default: process.cwd() }, base: { type: 'string' },
         mode: { type: 'string', default: 'uncommitted' }, branch: { type: 'boolean', default: false },
         config: { type: 'string' }, workspace: { type: 'string' }, 'base-config': { type: 'string' },
+        'change-gates': { type: 'string' }, 'expected-change-hash': { type: 'string' },
         'human-approved': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false }, ...extraOptions,
       },
@@ -408,7 +411,7 @@ export function checkFileTypeIfExists(absPath, label, kind) {
   return null;
 }
 
-function readRegularFileUtf8(absPath, label, { checkAncestors = true } = {}) {
+function readRegularFileBytes(absPath, label, { checkAncestors = true } = {}) {
   if (checkAncestors) {
     const symHit = findSymlinkInPath(absPath);
     reqCfg(!symHit, `${label} must not be or traverse a symbolic link: ${symHit}`);
@@ -426,8 +429,13 @@ function readRegularFileUtf8(absPath, label, { checkAncestors = true } = {}) {
   }
   try {
     reqCfg(fs.fstatSync(fd).isFile(), `${label} must be a regular file: ${absPath}`);
-    return fs.readFileSync(fd, 'utf8');
+    return fs.readFileSync(fd);
   } finally { fs.closeSync(fd); }
+}
+
+function readRegularFileUtf8(absPath, label, { checkAncestors = true } = {}) {
+  const raw = readRegularFileBytes(absPath, label, { checkAncestors });
+  return raw === null ? null : raw.toString('utf8');
 }
 
 function collectGitMetadataRoots(realRepoDir) {
@@ -687,51 +695,71 @@ function resolveCanonicalPath(targetPath) {
   catch { return abs; }
 }
 
-export function checkInRepoReceiptPath(repoDir, absReceipt) {
+function checkInRepoDisposableFilePath(repoDir, absPath, { insideGitMsg, insideGitDirMsg, trackedMsg, unignoredMsg }) {
   let realRepoDir = path.resolve(repoDir);
   try {
     if (!fs.statSync(realRepoDir).isDirectory()) return null;
     realRepoDir = fs.realpathSync(realRepoDir);
   } catch { return null; }
+  const canonical = resolveCanonicalPath(absPath);
+  for (const gitMeta of collectGitMetadataRoots(realRepoDir)) {
+    if (isSameOrSubpath(gitMeta, canonical) || isSameOrSubpath(gitMeta, absPath)) {
+      return insideGitMsg(gitMeta);
+    }
+  }
   const topRaw = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
   if (!topRaw) return null;
   let gitTop = topRaw.trim();
   try { gitTop = fs.realpathSync(gitTop); } catch {}
-  const canonicalReceipt = resolveCanonicalPath(absReceipt);
   const caseFold = process.platform === 'darwin' || process.platform === 'win32';
-  const rel = path.relative(caseFold ? gitTop.toLowerCase() : gitTop, caseFold ? canonicalReceipt.toLowerCase() : canonicalReceipt);
+  const rel = path.relative(caseFold ? gitTop.toLowerCase() : gitTop, caseFold ? canonical.toLowerCase() : canonical);
   if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
-  const origRel = path.relative(gitTop, canonicalReceipt);
+  const origRel = path.relative(gitTop, canonical);
   const posixRel = normalizeRelPath(caseFold && (origRel.startsWith('..') || path.isAbsolute(origRel)) ? rel : origRel);
   const relLower = posixRel.toLowerCase();
   if (!posixRel || relLower === '.git' || relLower.startsWith('.git/')) {
-    return `Refusing to write receipt inside .git directory: ${absReceipt}`;
+    return insideGitDirMsg();
   }
   if (execGit(gitTop, ['ls-files', '--error-unmatch', '--', posixRel]) !== null) {
-    return `Refusing to write receipt to Git-tracked path: ${posixRel}`;
+    return trackedMsg(posixRel);
   }
   if (execGit(gitTop, ['check-ignore', '-q', '--', posixRel]) === null) {
-    return `Refusing to write receipt to unignored in-repo path: ${posixRel}. Add it to .gitignore (or .git/info/exclude) or choose a path outside the repository.`;
+    return unignoredMsg(posixRel);
   }
   return null;
+}
+
+export function checkInRepoReceiptPath(repoDir, absReceipt) {
+  return checkInRepoDisposableFilePath(repoDir, absReceipt, {
+    insideGitMsg: gitMeta => `Refusing to write receipt inside Git metadata (${gitMeta}): ${absReceipt}`,
+    insideGitDirMsg: () => `Refusing to write receipt inside .git directory: ${absReceipt}`,
+    trackedMsg: posixRel => `Refusing to write receipt to Git-tracked path: ${posixRel}`,
+    unignoredMsg: posixRel => `Refusing to write receipt to unignored in-repo path: ${posixRel}. Add it to .gitignore (or .git/info/exclude) or choose a path outside the repository.`,
+  });
+}
+
+function validateGateEntries(gates, { prefix = '', requireNonEmpty = false } = {}) {
+  reqCfg(Array.isArray(gates) && (!requireNonEmpty || gates.length > 0),
+    requireNonEmpty ? `${prefix}gates must be a non-empty array` : `${prefix}gates must be an array`);
+  const seenIds = new Set();
+  for (const g of gates) {
+    reqCfg(isObj(g) && typeof g.id === 'string' && g.id.trim() && typeof g.command === 'string' && g.command.trim(),
+      prefix ? `${prefix}each gate requires non-empty string id and command` : 'Each gate requires non-empty string id and command');
+    reqCfg(!seenIds.has(g.id),
+      prefix ? `${prefix}duplicate gate id "${g.id}"` : `Duplicate gate id "${g.id}"`);
+    seenIds.add(g.id);
+    reqCfg(isOptPosInt(g.budgetMs),
+      prefix ? `${prefix}gate "${g.id}" budgetMs must be a positive integer` : `Gate "${g.id}" budgetMs must be a positive integer`);
+    reqCfg(isOptBool(g.allowSkipped),
+      prefix ? `${prefix}gate "${g.id}" allowSkipped must be a boolean` : `Gate "${g.id}" allowSkipped must be a boolean`);
+  }
 }
 
 function assertValidConfig(cfg, { rejectUnsupportedKeys = true } = {}) {
   reqCfg(isObj(cfg), 'Config must be a JSON object');
   reqCfg(cfg.version === 1, 'Config version must be 1');
   validateReceiptPathValue(cfg.receiptPath, 'receiptPath');
-  if (cfg.gates !== undefined) {
-    reqCfg(Array.isArray(cfg.gates), 'gates must be an array');
-    const seenIds = new Set();
-    for (const g of cfg.gates) {
-      reqCfg(isObj(g) && typeof g.id === 'string' && g.id.trim() && typeof g.command === 'string' && g.command.trim(),
-        'Each gate requires non-empty string id and command');
-      reqCfg(!seenIds.has(g.id), `Duplicate gate id "${g.id}"`);
-      seenIds.add(g.id);
-      reqCfg(isOptPosInt(g.budgetMs), `Gate "${g.id}" budgetMs must be a positive integer`);
-      reqCfg(isOptBool(g.allowSkipped), `Gate "${g.id}" allowSkipped must be a boolean`);
-    }
-  }
+  if (cfg.gates !== undefined) validateGateEntries(cfg.gates);
   if (rejectUnsupportedKeys) {
     const disallowed = Object.keys(cfg).filter(k => !CONFIG_ALLOWED_KEYS.has(k));
     if (disallowed.length > 0) {
@@ -756,6 +784,118 @@ function resolveConfigLocation(repoDir, configPath = DEFAULT_CONFIG_PATH) {
   const rel = path.relative(realRepoDir, canonical);
   const repoRelConfig = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel) ? normalizeRelPath(rel) : null;
   return { absConfig, repoRelConfig, displayPath: repoRelConfig ?? raw };
+}
+
+function validateExpectedChangeHash(val) {
+  if (val === undefined) return null;
+  reqCfg(typeof val === 'string' && HASH16_RE.test(val),
+    '--expected-change-hash must be exactly 16 lowercase hexadecimal characters');
+  return val;
+}
+
+function assertValidChangeGatesConfig(cfg, displayPath) {
+  reqCfg(isObj(cfg), `${displayPath}: config must be a JSON object`);
+  const disallowed = Object.keys(cfg).filter(k => !CHANGE_GATES_ALLOWED_KEYS.has(k));
+  reqCfg(disallowed.length === 0,
+    `${displayPath}: contains unsupported key(s): ${disallowed.join(', ')} (only version and gates are permitted)`);
+  reqCfg(cfg.version === 1, `${displayPath}: version must be 1`);
+  validateGateEntries(cfg.gates, { prefix: `${displayPath}: `, requireNonEmpty: true });
+  return cfg;
+}
+
+function checkInRepoChangeGatesPath(realRepoDir, absPath) {
+  return checkInRepoDisposableFilePath(realRepoDir, absPath, {
+    insideGitMsg: gitMeta => `--change-gates must not be inside Git metadata (${gitMeta}): ${absPath}`,
+    insideGitDirMsg: () => `--change-gates must not be inside .git directory: ${absPath}`,
+    trackedMsg: posixRel => `--change-gates must not be a Git-tracked path: ${posixRel}`,
+    unignoredMsg: posixRel => `--change-gates must be ignored via .gitignore (or .git/info/exclude), or placed outside the repository: ${posixRel}`,
+  });
+}
+
+export function collectBaselineConfigPaths(realRepoDir, configPath = DEFAULT_CONFIG_PATH, extCtx = null) {
+  const paths = [];
+  if (extCtx?.externalMode) {
+    if (extCtx.absConfig) {
+      paths.push(extCtx.absConfig);
+      paths.push(deriveLocalConfigPath(extCtx.absConfig));
+    }
+    if (extCtx.absBaseConfig) paths.push(extCtx.absBaseConfig);
+    if (extCtx.baselinePath) paths.push(extCtx.baselinePath);
+    if (extCtx.absWorkspace) paths.push(path.join(extCtx.absWorkspace, BASELINE_CONFIG_FILENAME));
+  } else {
+    const cfgRel = configPath ?? DEFAULT_CONFIG_PATH;
+    paths.push(resolveConfigLocation(realRepoDir, cfgRel).absConfig);
+    paths.push(resolveConfigLocation(realRepoDir, deriveLocalConfigPath(cfgRel)).absConfig);
+    if (extCtx?.absBaseConfig) paths.push(extCtx.absBaseConfig);
+  }
+  return [...new Set(paths.filter(Boolean))];
+}
+
+export function pathsCollideCanonical(a, b) {
+  return Boolean(a && b) && caseFoldPath(resolveCanonicalPath(a)) === caseFoldPath(resolveCanonicalPath(b));
+}
+
+export function resolveChangeGatesAbsPath(realRepoDir, changeGatesPath, extCtx = null) {
+  const expanded = normalizeCliPath(changeGatesPath, '--change-gates');
+  return extCtx?.externalMode && !path.isAbsolute(expanded)
+    ? path.resolve(extCtx.absWorkspace, expanded)
+    : (path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(realRepoDir, expanded));
+}
+
+export function loadChangeGatesStrict({
+  realRepoDir, changeGatesPath = undefined, expectedChangeHash = undefined,
+  extCtx = null, baselineAbsPaths = [], receiptAbsPath = null,
+} = {}) {
+  if (changeGatesPath === undefined) {
+    reqCfg(expectedChangeHash === undefined, '--expected-change-hash requires --change-gates');
+    return null;
+  }
+  const expectedHash = validateExpectedChangeHash(expectedChangeHash);
+  const absPath = resolveChangeGatesAbsPath(realRepoDir, changeGatesPath, extCtx);
+
+  if (extCtx?.externalMode) {
+    assertSafeExternalFilePath(absPath, '--change-gates', realRepoDir, extCtx.forbiddenRoots, { mustExist: true });
+  } else {
+    const symHit = findSymlinkInPath(absPath);
+    reqCfg(!symHit, `--change-gates must not be or traverse a symbolic link: ${symHit}`);
+    const typeErr = checkFileTypeIfExists(absPath, '--change-gates', 'file');
+    reqCfg(!typeErr, typeErr);
+    reqCfg(fs.existsSync(absPath), `--change-gates does not exist: ${absPath}`);
+    const inRepoErr = checkInRepoChangeGatesPath(realRepoDir, absPath);
+    reqCfg(!inRepoErr, inRepoErr);
+  }
+
+  for (const b of baselineAbsPaths) {
+    if (pathsCollideCanonical(absPath, b)) {
+      throw new Error(`--change-gates must not collide with baseline config path: ${absPath}`);
+    }
+  }
+  if (receiptAbsPath && pathsCollideCanonical(absPath, receiptAbsPath)) {
+    const err = new Error(`--change-gates must not collide with receiptPath: ${absPath}`);
+    err.code = 'CHANGE_GATES_RECEIPT_COLLISION';
+    throw err;
+  }
+
+  const rawBuf = readRegularFileBytes(absPath, '--change-gates', { checkAncestors: true });
+  reqCfg(rawBuf !== null, `--change-gates does not exist: ${absPath}`);
+  const hash = crypto.createHash('sha256').update(rawBuf).digest('hex').slice(0, 16);
+  let text;
+  try { text = UTF8_STRICT.decode(rawBuf); }
+  catch { throw new Error(`--change-gates must be valid UTF-8: ${absPath}`); }
+  let parsed;
+  try { parsed = JSON.parse(text); }
+  catch (err) { throw new Error(`--change-gates (${absPath}): ${err instanceof Error ? err.message : String(err)}`); }
+  assertValidChangeGatesConfig(parsed, absPath);
+  if (expectedHash !== null && hash !== expectedHash) {
+    const err = new Error(
+      `change_gates_hash_mismatch: expected ${expectedHash}, got ${hash} — refresh --expected-change-hash only after human review of updated change gates`
+    );
+    err.code = 'CHANGE_GATES_HASH_MISMATCH';
+    err.actualHash = hash;
+    err.expectedHash = expectedHash;
+    throw err;
+  }
+  return { absPath, hash, expectedHash, cfg: parsed };
 }
 
 export function loadConfigFileStrict(absPath, displayPath, { required = false, checkAncestors = true } = {}) {
@@ -1048,6 +1188,7 @@ export function evaluateRepoGate({
   mode = 'uncommitted', humanApproved = false,
   globalConfigPath = undefined, env = process.env,
   workspaceDir = undefined, baseConfigPath = undefined,
+  changeGatesPath = undefined, expectedChangeHash = undefined,
 } = {}) {
   const validation = validateRepoAndBase(repoDir, baseRef, { mode });
   if (!validation.ok) return makeReport(validation.resolvedDir, mode, { error: validation.error });
@@ -1087,11 +1228,12 @@ export function evaluateRepoGate({
       cfgError = err instanceof Error ? err.message : String(err);
       if (err?.unsupportedKeysOnly) cfgForRatchet = err.parsedConfig;
     }
+    let resolvedReceipt = null;
     try {
-      resolveReceiptSetting({
+      resolvedReceipt = resolveReceiptSetting({
         repoDir: realRepoDir, configPath, projectCfg: cfg, globalConfigPath, env,
         workspaceDir, extCtx,
-      });
+      }).receiptPath;
     } catch (err) {
       const ovErr = err instanceof Error ? err.message : String(err);
       return makeReport(resolvedDir, mode, {
@@ -1099,6 +1241,9 @@ export function evaluateRepoGate({
         error: ovErr,
       });
     }
+    const receiptAbsPath = resolvedReceipt
+      ? (path.isAbsolute(resolvedReceipt) ? path.resolve(resolvedReceipt) : path.resolve(realRepoDir, resolvedReceipt))
+      : null;
 
     const diffArgsList = getSnapshotDiffArgs(mode, baseCommit);
     const nameStatus = collectUniqueNameStatus(realRepoDir, diffArgsList);
@@ -1117,11 +1262,30 @@ export function evaluateRepoGate({
       human_approval_required: gateChanges.length > 0,
       human_approved: gateChanges.length > 0 ? Boolean(humanApproved) : false,
     };
+    const changeExtras = {};
+    if (changeGatesPath !== undefined || expectedChangeHash !== undefined) {
+      try {
+        const baselineAbsPaths = collectBaselineConfigPaths(realRepoDir, configPath, extCtx);
+        const cg = loadChangeGatesStrict({
+          realRepoDir, changeGatesPath, expectedChangeHash, extCtx, baselineAbsPaths, receiptAbsPath,
+        });
+        if (cg) {
+          changeExtras.change_gates_hash = cg.hash;
+          changeExtras.change_gates_count = cg.cfg.gates.length;
+          if (cg.expectedHash !== null) changeExtras.expected_change_hash = cg.expectedHash;
+        }
+      } catch (err) {
+        changeExtras.change_gates_error = err instanceof Error ? err.message : String(err);
+        if (err?.actualHash) changeExtras.change_gates_hash = err.actualHash;
+        if (err?.expectedHash) changeExtras.expected_change_hash = err.expectedHash;
+      }
+    }
     return makeReport(resolvedDir, mode, {
       ...(extCtx.externalMode ? { workspace_dir: extCtx.absWorkspace } : {}),
       base_ref: baseExists ? validation.baseRef : null, working_tree_hash: computeHashInternal(validation),
       changed_files: allChanged,
       ...(cfgError ? { config_error: cfgError } : {}),
+      ...changeExtras,
       gate_change: gateChange,
       gate_weakening: gateWeakening,
     });
@@ -1135,7 +1299,8 @@ export function evaluateRepoGate({
 
 const USAGE = `Usage: gate-check.mjs [options]
   --repo <dir> --base <ref> --mode <uncommitted|branch> --branch --config <path>
-  --workspace <dir> --base-config <path> --human-approved --no-fail -h|--help
+  --workspace <dir> --base-config <path> --change-gates <path> --expected-change-hash <16-hex>
+  --human-approved --no-fail -h|--help
 `;
 
 function main() {
@@ -1144,12 +1309,13 @@ function main() {
   const report = evaluateRepoGate({
     repoDir: v.repo, baseRef: v.base, configPath: v.config,
     workspaceDir: v.workspace, baseConfigPath: v['base-config'],
+    changeGatesPath: v['change-gates'], expectedChangeHash: v['expected-change-hash'],
     mode: v.mode, humanApproved: v['human-approved'],
   });
   console.log(JSON.stringify(report, null, 2));
   if (report.error) process.exitCode = 1;
   else if (report.gate_weakening.detected && !v['human-approved'] && !v['no-fail']) process.exitCode = 2;
-  else if (report.config_error) process.exitCode = 1;
+  else if (report.config_error || report.change_gates_error) process.exitCode = 1;
 }
 
 if (isMainScript(import.meta.url)) main();
