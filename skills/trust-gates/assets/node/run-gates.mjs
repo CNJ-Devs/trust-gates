@@ -265,12 +265,14 @@ export function runTrustGates({
         receiptCgCollisionErr = `--change-gates must not collide with receiptPath: ${cgAbsGuard}`;
       }
     } catch {
+      // Fail closed on receipt write if --change-gates cannot be normalized safely.
       effectiveReceipt = null;
     }
   }
   if ((pre.gate_weakening.detected || pre.gate_change.human_approval_required) && !humanApproved) {
     const blocked_reason = `gate_${pre.gate_weakening.detected ? 'weakening' : 'change'} detected without explicit human authorization (--human-approved)`;
-    const cgErr = pre.change_gates_error ?? receiptCgCollisionErr;
+    const cgErrParts = [pre.change_gates_error, receiptCgCollisionErr].filter(Boolean);
+    const cgErr = cgErrParts.length > 0 ? [...new Set(cgErrParts)].join('; ') : null;
     return abort(`[trust-gates] Blocked before executing gates: ${blocked_reason}`, {
       base_ref: pre.base_ref, working_tree_hash: pre.working_tree_hash, blocked_reason,
       ...(pre.config_error ? { config_error: pre.config_error } : {}),

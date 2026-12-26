@@ -1181,6 +1181,11 @@ describe('Per-change acceptance gates (--change-gates, --expected-change-hash)',
     const wtGitDir = git(wtDir, ['rev-parse', '--absolute-git-dir']);
     const wtGitFile = writeJson(path.join(wtGitDir, 'cg.json'), changeGatesConfig([{ id: 'CHG:wt', command: 'true' }]));
     assert.equal(runCli(GATE_CHECK, ['--repo', wtDir, '--change-gates', wtGitFile]).status, 1);
+    const wtReceiptPath = path.join(wtGitDir, 'receipt.json');
+    const wtReceiptRes = runCli(RUN_GATES, ['--repo', wtDir, '--config', path.join(repo, 'trust-gates.json'), '--receipt', wtReceiptPath, '--allow-empty-gates', '--quiet']);
+    assert.equal(wtReceiptRes.status, 1);
+    assert.match(wtReceiptRes.json.error, /Git metadata/);
+    assert.equal(fs.existsSync(wtReceiptPath), false);
 
     // Invalid schemas rejected
     const badSchemas = [
@@ -1255,6 +1260,16 @@ describe('Per-change acceptance gates (--change-gates, --expected-change-hash)',
     assert.equal(runWeakCol.json.gate_weakening.detected, true);
     assert.match(runWeakCol.json.change_gates_error, /must not collide with receiptPath/);
     assert.equal(fs.readFileSync(weakCgAbs, 'utf8'), weakCgBefore);
+    // Simultaneous invalid change-gates.json + colliding CLI --receipt preserves exit 2, reports both diagnostics, and leaves file untouched
+    const badWeakCgRel = '.trust-gates/bad-weak-cg.json';
+    const badWeakCgAbs = writeJson(path.join(weakRepo, badWeakCgRel), { version: 1, gates: [] });
+    const badWeakCgBefore = fs.readFileSync(badWeakCgAbs, 'utf8');
+    const runWeakBoth = runCli(RUN_GATES, ['--repo', weakRepo, '--change-gates', badWeakCgRel, '--receipt', badWeakCgRel, '--quiet']);
+    assert.equal(runWeakBoth.status, 2);
+    assert.equal(runWeakBoth.json.gate_weakening.detected, true);
+    assert.match(runWeakBoth.json.change_gates_error, /non-empty array/);
+    assert.match(runWeakBoth.json.change_gates_error, /must not collide with receiptPath/);
+    assert.equal(fs.readFileSync(badWeakCgAbs, 'utf8'), badWeakCgBefore);
 
     // pre.error aborts from a different CWD and when resolveExternalContext throws must never overwrite change-gates.json
     const otherCwd = makeTempDir('tg-other-cwd-');

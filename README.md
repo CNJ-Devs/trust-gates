@@ -1,6 +1,6 @@
 # trust-gates
 
-An agent skill for deterministic outcome verification gates in AI coding workflows — keeping existing invariants from regressing, locking tests and CI against silent weakening, and preventing verification bloat.
+An agent skill for deterministic outcome verification gates in AI coding workflows — keeping existing invariants from regressing, verifying per-change acceptance gates, locking tests and CI against silent weakening, and preventing verification bloat.
 
 Inspired by [@poteto](https://x.com/poteto).
 
@@ -12,7 +12,7 @@ Inspired by [@poteto](https://x.com/poteto).
 - **Harden after failures** — Turn real bugs and regressions into minimal permanent gates proven red-to-green against the target fault.
 - **Prune bloat** — Track per-gate latency budgets, fix flaky checks, and run reverse ablation against a fault matrix so slow redundant checks can be removed safely.
 
-Code/PR review orchestration, risk tiering, and recovery governance belong to separate workflows rather than `trust-gates`.
+Semantic blind evaluation, code/PR review orchestration, risk tiering, and recovery governance belong to separate workflows rather than `trust-gates`.
 
 ## Install
 

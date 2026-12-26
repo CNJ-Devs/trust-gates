@@ -695,51 +695,71 @@ function resolveCanonicalPath(targetPath) {
   catch { return abs; }
 }
 
-export function checkInRepoReceiptPath(repoDir, absReceipt) {
+function checkInRepoDisposableFilePath(repoDir, absPath, { insideGitMsg, insideGitDirMsg, trackedMsg, unignoredMsg }) {
   let realRepoDir = path.resolve(repoDir);
   try {
     if (!fs.statSync(realRepoDir).isDirectory()) return null;
     realRepoDir = fs.realpathSync(realRepoDir);
   } catch { return null; }
+  const canonical = resolveCanonicalPath(absPath);
+  for (const gitMeta of collectGitMetadataRoots(realRepoDir)) {
+    if (isSameOrSubpath(gitMeta, canonical) || isSameOrSubpath(gitMeta, absPath)) {
+      return insideGitMsg(gitMeta);
+    }
+  }
   const topRaw = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
   if (!topRaw) return null;
   let gitTop = topRaw.trim();
   try { gitTop = fs.realpathSync(gitTop); } catch {}
-  const canonicalReceipt = resolveCanonicalPath(absReceipt);
   const caseFold = process.platform === 'darwin' || process.platform === 'win32';
-  const rel = path.relative(caseFold ? gitTop.toLowerCase() : gitTop, caseFold ? canonicalReceipt.toLowerCase() : canonicalReceipt);
+  const rel = path.relative(caseFold ? gitTop.toLowerCase() : gitTop, caseFold ? canonical.toLowerCase() : canonical);
   if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
-  const origRel = path.relative(gitTop, canonicalReceipt);
+  const origRel = path.relative(gitTop, canonical);
   const posixRel = normalizeRelPath(caseFold && (origRel.startsWith('..') || path.isAbsolute(origRel)) ? rel : origRel);
   const relLower = posixRel.toLowerCase();
   if (!posixRel || relLower === '.git' || relLower.startsWith('.git/')) {
-    return `Refusing to write receipt inside .git directory: ${absReceipt}`;
+    return insideGitDirMsg();
   }
   if (execGit(gitTop, ['ls-files', '--error-unmatch', '--', posixRel]) !== null) {
-    return `Refusing to write receipt to Git-tracked path: ${posixRel}`;
+    return trackedMsg(posixRel);
   }
   if (execGit(gitTop, ['check-ignore', '-q', '--', posixRel]) === null) {
-    return `Refusing to write receipt to unignored in-repo path: ${posixRel}. Add it to .gitignore (or .git/info/exclude) or choose a path outside the repository.`;
+    return unignoredMsg(posixRel);
   }
   return null;
+}
+
+export function checkInRepoReceiptPath(repoDir, absReceipt) {
+  return checkInRepoDisposableFilePath(repoDir, absReceipt, {
+    insideGitMsg: gitMeta => `Refusing to write receipt inside Git metadata (${gitMeta}): ${absReceipt}`,
+    insideGitDirMsg: () => `Refusing to write receipt inside .git directory: ${absReceipt}`,
+    trackedMsg: posixRel => `Refusing to write receipt to Git-tracked path: ${posixRel}`,
+    unignoredMsg: posixRel => `Refusing to write receipt to unignored in-repo path: ${posixRel}. Add it to .gitignore (or .git/info/exclude) or choose a path outside the repository.`,
+  });
+}
+
+function validateGateEntries(gates, { prefix = '', requireNonEmpty = false } = {}) {
+  reqCfg(Array.isArray(gates) && (!requireNonEmpty || gates.length > 0),
+    requireNonEmpty ? `${prefix}gates must be a non-empty array` : `${prefix}gates must be an array`);
+  const seenIds = new Set();
+  for (const g of gates) {
+    reqCfg(isObj(g) && typeof g.id === 'string' && g.id.trim() && typeof g.command === 'string' && g.command.trim(),
+      prefix ? `${prefix}each gate requires non-empty string id and command` : 'Each gate requires non-empty string id and command');
+    reqCfg(!seenIds.has(g.id),
+      prefix ? `${prefix}duplicate gate id "${g.id}"` : `Duplicate gate id "${g.id}"`);
+    seenIds.add(g.id);
+    reqCfg(isOptPosInt(g.budgetMs),
+      prefix ? `${prefix}gate "${g.id}" budgetMs must be a positive integer` : `Gate "${g.id}" budgetMs must be a positive integer`);
+    reqCfg(isOptBool(g.allowSkipped),
+      prefix ? `${prefix}gate "${g.id}" allowSkipped must be a boolean` : `Gate "${g.id}" allowSkipped must be a boolean`);
+  }
 }
 
 function assertValidConfig(cfg, { rejectUnsupportedKeys = true } = {}) {
   reqCfg(isObj(cfg), 'Config must be a JSON object');
   reqCfg(cfg.version === 1, 'Config version must be 1');
   validateReceiptPathValue(cfg.receiptPath, 'receiptPath');
-  if (cfg.gates !== undefined) {
-    reqCfg(Array.isArray(cfg.gates), 'gates must be an array');
-    const seenIds = new Set();
-    for (const g of cfg.gates) {
-      reqCfg(isObj(g) && typeof g.id === 'string' && g.id.trim() && typeof g.command === 'string' && g.command.trim(),
-        'Each gate requires non-empty string id and command');
-      reqCfg(!seenIds.has(g.id), `Duplicate gate id "${g.id}"`);
-      seenIds.add(g.id);
-      reqCfg(isOptPosInt(g.budgetMs), `Gate "${g.id}" budgetMs must be a positive integer`);
-      reqCfg(isOptBool(g.allowSkipped), `Gate "${g.id}" allowSkipped must be a boolean`);
-    }
-  }
+  if (cfg.gates !== undefined) validateGateEntries(cfg.gates);
   if (rejectUnsupportedKeys) {
     const disallowed = Object.keys(cfg).filter(k => !CONFIG_ALLOWED_KEYS.has(k));
     if (disallowed.length > 0) {
@@ -779,47 +799,17 @@ function assertValidChangeGatesConfig(cfg, displayPath) {
   reqCfg(disallowed.length === 0,
     `${displayPath}: contains unsupported key(s): ${disallowed.join(', ')} (only version and gates are permitted)`);
   reqCfg(cfg.version === 1, `${displayPath}: version must be 1`);
-  reqCfg(Array.isArray(cfg.gates) && cfg.gates.length > 0,
-    `${displayPath}: gates must be a non-empty array`);
-  const seenIds = new Set();
-  for (const g of cfg.gates) {
-    reqCfg(isObj(g) && typeof g.id === 'string' && g.id.trim() && typeof g.command === 'string' && g.command.trim(),
-      `${displayPath}: each gate requires non-empty string id and command`);
-    reqCfg(!seenIds.has(g.id), `${displayPath}: duplicate gate id "${g.id}"`);
-    seenIds.add(g.id);
-    reqCfg(isOptPosInt(g.budgetMs), `${displayPath}: gate "${g.id}" budgetMs must be a positive integer`);
-    reqCfg(isOptBool(g.allowSkipped), `${displayPath}: gate "${g.id}" allowSkipped must be a boolean`);
-  }
+  validateGateEntries(cfg.gates, { prefix: `${displayPath}: `, requireNonEmpty: true });
   return cfg;
 }
 
 function checkInRepoChangeGatesPath(realRepoDir, absPath) {
-  const canonical = resolveCanonicalPath(absPath);
-  for (const gitMeta of collectGitMetadataRoots(realRepoDir)) {
-    if (isSameOrSubpath(gitMeta, canonical) || isSameOrSubpath(gitMeta, absPath)) {
-      return `--change-gates must not be inside Git metadata (${gitMeta}): ${absPath}`;
-    }
-  }
-  const topRaw = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
-  if (!topRaw) return null;
-  let gitTop = topRaw.trim();
-  try { gitTop = fs.realpathSync(gitTop); } catch {}
-  const caseFold = process.platform === 'darwin' || process.platform === 'win32';
-  const rel = path.relative(caseFold ? gitTop.toLowerCase() : gitTop, caseFold ? canonical.toLowerCase() : canonical);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
-  const origRel = path.relative(gitTop, canonical);
-  const posixRel = normalizeRelPath(caseFold && (origRel.startsWith('..') || path.isAbsolute(origRel)) ? rel : origRel);
-  const relLower = posixRel.toLowerCase();
-  if (!posixRel || relLower === '.git' || relLower.startsWith('.git/')) {
-    return `--change-gates must not be inside .git directory: ${absPath}`;
-  }
-  if (execGit(gitTop, ['ls-files', '--error-unmatch', '--', posixRel]) !== null) {
-    return `--change-gates must not be a Git-tracked path: ${posixRel}`;
-  }
-  if (execGit(gitTop, ['check-ignore', '-q', '--', posixRel]) === null) {
-    return `--change-gates must be ignored via .gitignore (or .git/info/exclude), or placed outside the repository: ${posixRel}`;
-  }
-  return null;
+  return checkInRepoDisposableFilePath(realRepoDir, absPath, {
+    insideGitMsg: gitMeta => `--change-gates must not be inside Git metadata (${gitMeta}): ${absPath}`,
+    insideGitDirMsg: () => `--change-gates must not be inside .git directory: ${absPath}`,
+    trackedMsg: posixRel => `--change-gates must not be a Git-tracked path: ${posixRel}`,
+    unignoredMsg: posixRel => `--change-gates must be ignored via .gitignore (or .git/info/exclude), or placed outside the repository: ${posixRel}`,
+  });
 }
 
 export function collectBaselineConfigPaths(realRepoDir, configPath = DEFAULT_CONFIG_PATH, extCtx = null) {

@@ -1,6 +1,6 @@
 # Deterministic Gate Rules & Monotonic Ratchet Reference
 
-Canonical rules runnable with native `git` and POSIX tools. This doc owns principles, ratchet invariants, authorization/exit codes, and `working_tree_hash`; exact built-in regex tables live once in [`assets/node/gate-check.mjs`](../assets/node/gate-check.mjs) and [`assets/node/run-gates.mjs`](../assets/node/run-gates.mjs).
+Canonical rules runnable with native `git` and POSIX tools. This doc owns principles, ratchet invariants, authorization/exit codes, per-change gate contracts, `working_tree_hash`, and `change_gates_hash`; exact built-in regex tables live once in [`assets/node/gate-check.mjs`](../assets/node/gate-check.mjs) and [`assets/node/run-gates.mjs`](../assets/node/run-gates.mjs).
 
 ## 1. Fail-Closed Pre-Flight
 
