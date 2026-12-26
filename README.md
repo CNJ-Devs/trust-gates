@@ -9,7 +9,7 @@ Inspired by [@poteto](https://x.com/poteto).
 - **Bootstrap gates** — Set up fast, repo-native L0/L1 verification gates for existing codebases or Day-0 empty/pre-code repos using your project's own tooling (in-repo or zero-footprint external workspace).
 - **Define change gates** — Derive and hash-lock falsifiable per-change deterministic acceptance gates from available context before coding, kept isolated from baseline regression gates.
 - **Verify changes** — Run declared baseline and optional per-change gates with latency budgets, fail closed on skipped-test fake greens or tampered change gates, enforce a monotonic ratchet against test/CI/gate weakening, require explicit authorization for intentional gate changes, emit a working-tree-bound receipt, and recommend which per-change checks to promote or retire before code review.
-- **Harden after failures** — Turn real bugs and regressions into minimal permanent gates proven red-to-green against the target fault.
+- **Harden after failures or promoted checks** — Turn observed bugs, regressions, or promoted invariants into minimal permanent gates proven red-to-green against the target fault or invariant.
 - **Prune bloat** — Track per-gate latency budgets, fix flaky checks, and run reverse ablation against a fault matrix so slow redundant checks can be removed safely.
 
 Semantic blind evaluation, code/PR review orchestration, risk tiering, and recovery governance belong to separate workflows rather than `trust-gates`.
