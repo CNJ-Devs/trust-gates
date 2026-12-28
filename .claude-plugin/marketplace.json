@@ -8,7 +8,7 @@
     {
       "name": "trust-gates",
       "description": "Unified .trust-gates/ and external zero-footprint deterministic verification gates, zero-copy runner scripts, project-local rules.md/rulesFile, monotonic ratchets, fault-injection hardening, ablation pruning, and tree-bound receipts.",
-      "version": "2.0.0",
+      "version": "0.2.0",
       "source": "./"
     }
   ]
