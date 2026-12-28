@@ -30,13 +30,13 @@ function hasSkippedTestsOutput(stdout = '', stderr = '') {
   return SKIPPED_OUTPUT_PATTERNS.some(re => re.test(combined));
 }
 
-function seedExternalBaseline(extCtx, realRepoDir, cfg) {
+function seedExternalBaseline(extCtx, realRepoDir, cfg, env = process.env) {
   const { absWorkspace, baselinePath, hadBaseline, forbiddenRoots } = extCtx;
   if (!baselinePath || !cfg || hadBaseline) return { seeded: false, error: null };
   const baseName = path.basename(baselinePath);
   const symDir = findSymlinkInPath(absWorkspace);
   if (symDir) return { seeded: false, error: `--workspace must not be or traverse a symbolic link: ${symDir}` };
-  const contErr = checkExternalPathContainment(baselinePath, baseName, realRepoDir, { forbiddenRoots });
+  const contErr = checkExternalPathContainment(baselinePath, baseName, realRepoDir, { forbiddenRoots, env });
   if (contErr) return { seeded: false, error: contErr };
   try {
     fs.mkdirSync(absWorkspace, { recursive: true });
@@ -53,7 +53,7 @@ function seedExternalBaseline(extCtx, realRepoDir, cfg) {
   }
 }
 
-function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false, { externalMode = false, realRepoDir = null } = {}) {
+function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false, { externalMode = false, realRepoDir = null, env = process.env } = {}) {
   const receipt = {
     schema: 'trust-gates/receipt/v2', overall_status: 'failed', verified_at: new Date().toISOString(),
     node_version: process.version, repo_dir: resolvedDir, over_budget_gates: [],
@@ -90,7 +90,7 @@ function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false, {
   let repoErr = null;
   try {
     repoErr = externalMode
-      ? checkExternalPathContainment(absReceipt, 'receiptPath', realRepoDir ?? resolvedDir)
+      ? checkExternalPathContainment(absReceipt, 'receiptPath', realRepoDir ?? resolvedDir, { env })
       : checkInRepoReceiptPath(resolvedDir, absReceipt);
   } catch (err) {
     repoErr = err instanceof Error ? err.message : String(err);
@@ -210,7 +210,7 @@ export function runTrustGates({
     return finalizeReceipt(outPath, pre.repo_dir, {
       ...wsField, mode, base_ref: null, working_tree_hash: null,
       gate_change: pre.gate_change, gate_weakening: pre.gate_weakening, ...extra,
-    }, streamLogsToStderr, { externalMode, realRepoDir: cachedRealRepoDir });
+    }, streamLogsToStderr, { externalMode, realRepoDir: cachedRealRepoDir, env });
   };
   if (pre.error) {
     // Fatal preflight errors never write or truncate a receipt file on disk; still surface receipt/change-gates diagnostics.
@@ -262,7 +262,11 @@ export function runTrustGates({
     }
     return abort(`[trust-gates] ${combinedErr}`, { error: combinedErr }, null);
   }
-  const { resolvedDir, realRepoDir, repoPrefix } = validateRepoAndBase(repoDir, baseRef, { mode });
+  const repoValidation = validateRepoAndBase(repoDir, baseRef, { mode, env });
+  if (!repoValidation.ok) {
+    return abort(`[trust-gates] ${repoValidation.error}`, { error: repoValidation.error }, null);
+  }
+  const { resolvedDir, realRepoDir, repoPrefix } = repoValidation;
   cachedRealRepoDir = realRepoDir;
   let extCtx;
   try {
@@ -349,6 +353,7 @@ export function runTrustGates({
   const rulesInfo = inspectRulesFile({
     realRepoDir, repoPrefix, mode, cfg: cfg ?? cfgForRatchet, extCtx,
     protectedAbsPaths: [...baselineAbsPaths, ...(absReceipt ? [absReceipt] : []), ...(cgAbsForRules ? [cgAbsForRules] : [])],
+    env,
   });
   const rules_error = rulesInfo.status === 'invalid' ? rulesInfo.error : null;
   // Never write or truncate a receipt file on disk when config or rules validation failed.
@@ -396,7 +401,7 @@ export function runTrustGates({
     try {
       changeGates = loadChangeGatesStrict({
         realRepoDir, changeGatesPath, expectedChangeHash, extCtx,
-        baselineAbsPaths: receiptProtectedPaths, receiptAbsPath: absReceipt,
+        baselineAbsPaths: receiptProtectedPaths, receiptAbsPath: absReceipt, env,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -432,7 +437,7 @@ export function runTrustGates({
       const legacyTarget = path.join(extCtx.absWorkspace, LEGACY_EXT_BASELINE_FILENAME);
       seedCtx = { ...extCtx, baselinePath: legacyTarget, hadBaseline: fs.existsSync(legacyTarget) };
     }
-    const seed = seedExternalBaseline(seedCtx, realRepoDir, cfg);
+    const seed = seedExternalBaseline(seedCtx, realRepoDir, cfg, env);
     if (seed.error) {
       return abort(`[trust-gates] ${seed.error}`, {
         base_ref: pre.base_ref, working_tree_hash: pre.working_tree_hash, error: seed.error,
@@ -562,7 +567,7 @@ export function runTrustGates({
     try {
       loadChangeGatesStrict({
         realRepoDir, changeGatesPath, expectedChangeHash: changeGates.hash, extCtx,
-        baselineAbsPaths: receiptProtectedPaths, receiptAbsPath: absReceipt,
+        baselineAbsPaths: receiptProtectedPaths, receiptAbsPath: absReceipt, env,
       });
     } catch (err) {
       recordPostMutation(`change_gates_mutated_during_run: ${err instanceof Error ? err.message : String(err)}`);
@@ -592,7 +597,7 @@ export function runTrustGates({
       ...(changeGates.expectedHash !== null ? { expected_change_hash: changeGates.expectedHash } : {}),
       change_gates: changeGateResults,
     } : {}),
-  }, streamLogsToStderr, { externalMode, realRepoDir });
+  }, streamLogsToStderr, { externalMode, realRepoDir, env });
 }
 
 const USAGE = `Usage: run-gates.mjs [options]

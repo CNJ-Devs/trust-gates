@@ -10,9 +10,11 @@ import {
   CONTROL_CHAR_RE, LEGACY_CONFIG_REL, LEGACY_EXT_BASELINE_FILENAME, LEGACY_EXT_CONFIG_FILENAME,
   LEGACY_LOCAL_CONFIG_REL, V2_CONFIG_REL, V2_DEFAULT_RULES_REL, V2_EXT_BASELINE_FILENAME,
   V2_EXT_CONFIG_FILENAME, V2_EXT_DEFAULT_RULES_FILENAME, V2_GITIGNORE_REL, V2_LOCAL_CONFIG_REL,
-  V2_RUNTIME_DIR_REL, V2_STATE_DIR, checkTrustGatesGitignoreContent, detectRepoIdentity,
-  getVolatileDirs, isImmutableRef, isSafeRelMarkdownPath, isSafeSchemaUri,
-  isVolatileExternalAllowed, normalizeRepoId, resolveExternalPaths,
+  V2_RUNTIME_DIR_REL, V2_STATE_DIR, buildSanitizedGitEnv, checkTrustGatesGitignoreContent,
+  detectRepoIdentity, findInterveningDotGitMarker, formatGitFailure, getVolatileDirs, gitExecRaw,
+  hasGitMarkerInTree, inspectGitWorktree, inspectNotGitRepoResult, isGitPermissionFailure,
+  isImmutableRef, isSafeRelMarkdownPath, isSafeSchemaUri, isVolatileExternalAllowed,
+  normalizeRepoId, resolveExternalPaths, stripTrailingNewline,
 } from './setup-utils.mjs';
 
 export const DEFAULT_CONFIG_PATH = V2_CONFIG_REL;
@@ -78,11 +80,11 @@ function toRepoRelPath(prefix, topPath) {
   return n;
 }
 
-export function execGit(repoDir, args, strict = false, encoding = 'utf8') {
+export function execGit(repoDir, args, strict = false, encoding = 'utf8', env = process.env) {
   try {
     return execFileSync('git', args, {
       cwd: repoDir, encoding, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      env: buildSanitizedGitEnv(env),
     });
   } catch (err) {
     if (err?.code === 'ENOBUFS') {
@@ -96,20 +98,20 @@ export function execGit(repoDir, args, strict = false, encoding = 'utf8') {
   }
 }
 
-const gitQuoted = (repoDir, args) => execGit(repoDir, ['-c', 'core.quotepath=false', ...args], true);
-const gitBuf = (repoDir, args) => execGit(repoDir, ['-c', 'core.quotepath=false', ...args], true, 'buffer');
-function gitNulTokens(repoDir, args) {
+const gitQuoted = (repoDir, args, env = process.env) => execGit(repoDir, ['-c', 'core.quotepath=false', ...args], true, 'utf8', env);
+const gitBuf = (repoDir, args, env = process.env) => execGit(repoDir, ['-c', 'core.quotepath=false', ...args], true, 'buffer', env);
+function gitNulTokens(repoDir, args, env = process.env) {
   const dashIdx = args.indexOf('--');
   const full = dashIdx >= 0 ? [...args.slice(0, dashIdx), '-z', ...args.slice(dashIdx)] : [...args, '-z'];
-  const raw = gitBuf(repoDir, full);
+  const raw = gitBuf(repoDir, full, env);
   try { return UTF8_STRICT.decode(raw).split('\0'); }
   catch { throw new Error('non_utf8_git_path: non-UTF-8 filename in git status/diff cannot be evaluated safely'); }
 }
-export function execGitStatus(repoDir, args, encoding = 'utf8') {
+export function execGitStatus(repoDir, args, encoding = 'utf8', env = process.env) {
   try {
     const stdout = execFileSync('git', args, {
       cwd: repoDir, encoding, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      env: buildSanitizedGitEnv(env),
     });
     return { status: 0, stdout };
   } catch (err) {
@@ -185,9 +187,9 @@ export const isGitTreeSymlink = (repoDir, ref, rel) => inspectGitTreeEntry(repoD
 export function isAccessDenied(err) {
   return Boolean(err && (err.code === 'EACCES' || err.code === 'EPERM'));
 }
-function resolveCommit(repoDir, ref) {
+function resolveCommit(repoDir, ref, env = process.env) {
   if (typeof ref !== 'string' || !ref.trim()) return null;
-  return execGit(repoDir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])?.trim() || null;
+  return execGit(repoDir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], false, 'utf8', env)?.trim() || null;
 }
 
 export function isSymlink(absPath) {
@@ -372,42 +374,54 @@ function inspectGitLabCiYaml(yamlText) {
   return { jobs, jobSteps, yamlError: st.yamlError };
 }
 
-export function validateRepoAndBase(repoDir = process.cwd(), baseRef = undefined, { mode = 'uncommitted' } = {}) {
+export function validateRepoAndBase(repoDir = process.cwd(), baseRef = undefined, { mode = 'uncommitted', env = process.env } = {}) {
   const resolvedDir = path.resolve(repoDir);
   const fail = (error, extra = {}) => ({ ok: false, resolvedDir, error, ...extra });
   if (!VALID_MODES.has(mode)) return fail(`Invalid mode "${mode}" (expected uncommitted or branch)`);
   try {
     if (!fs.statSync(resolvedDir).isDirectory()) return fail(`Repository path is not a directory: ${resolvedDir}`);
-  } catch { return fail(`Repository directory does not exist: ${resolvedDir}`); }
+  } catch (err) {
+    if (isAccessDenied(err)) return fail(`Permission denied accessing repository directory: ${resolvedDir}`, { sandboxBlocked: true });
+    return fail(`Repository directory does not exist: ${resolvedDir}`);
+  }
 
   // Resolve macOS aliases such as /tmp before comparing paths with Git’s physical worktree root.
-  const realRepoDir = fs.realpathSync(resolvedDir);
-  if (execGit(realRepoDir, ['rev-parse', '--is-inside-work-tree'])?.trim() !== 'true') {
-    return fail(`Not a Git work-tree: ${resolvedDir}`, { realRepoDir });
+  let realRepoDir;
+  try {
+    realRepoDir = fs.realpathSync(resolvedDir);
+  } catch (err) {
+    return fail(`Cannot resolve repository directory "${resolvedDir}": ${err instanceof Error ? err.message : String(err)}`, {
+      sandboxBlocked: isAccessDenied(err),
+    });
   }
-  const gitTop = fs.realpathSync(execGit(realRepoDir, ['rev-parse', '--show-toplevel'], true).trim());
+  const wt = inspectGitWorktree(realRepoDir, env);
+  if (!wt.ok) {
+    if (wt.notWorkTree) return fail(`Not a Git work-tree: ${resolvedDir}`, { realRepoDir, sandboxBlocked: false });
+    return fail(wt.error, { realRepoDir, sandboxBlocked: Boolean(wt.sandboxBlocked) });
+  }
+  const gitTop = wt.gitTop;
   const repoPrefix = normalizeRelPath(path.relative(gitTop, realRepoDir));
 
   let [ref, baseCommit, headCommit] = [baseRef ?? null, null, null];
   if (mode === 'branch') {
     if (baseRef === undefined) return fail('Branch mode requires explicit --base <commit>', { realRepoDir });
-    [baseCommit, headCommit] = [resolveCommit(realRepoDir, baseRef), resolveCommit(realRepoDir, 'HEAD')];
+    [baseCommit, headCommit] = [resolveCommit(realRepoDir, baseRef, env), resolveCommit(realRepoDir, 'HEAD', env)];
     if (!baseCommit) return fail(`Invalid base ref: ${baseRef}`, { realRepoDir });
     if (!headCommit) return fail('Branch mode requires a valid HEAD commit', { realRepoDir });
-    const subSt = execGit(realRepoDir, ['submodule', '--quiet', 'foreach', '--recursive', 'git status --porcelain -uall .'], true);
-    if (gitQuoted(realRepoDir, ['status', '--porcelain', '-z', '-uall', '--', '.']).length > 0 || subSt.trim().length > 0) {
+    const subSt = execGit(realRepoDir, ['submodule', '--quiet', 'foreach', '--recursive', 'git status --porcelain -uall .'], true, 'utf8', env);
+    if (gitQuoted(realRepoDir, ['status', '--porcelain', '-z', '-uall', '--', '.'], env).length > 0 || subSt.trim().length > 0) {
       return fail('dirty_worktree_in_branch_mode: clean or commit local edits before branch diff', { realRepoDir });
     }
   } else if (baseRef !== undefined) {
-    baseCommit = resolveCommit(realRepoDir, baseRef);
+    baseCommit = resolveCommit(realRepoDir, baseRef, env);
     if (!baseCommit) return fail(`Invalid base ref: ${baseRef}`, { realRepoDir });
-    headCommit = resolveCommit(realRepoDir, 'HEAD');
+    headCommit = resolveCommit(realRepoDir, 'HEAD', env);
   } else {
-    headCommit = resolveCommit(realRepoDir, 'HEAD');
+    headCommit = resolveCommit(realRepoDir, 'HEAD', env);
     if (headCommit) [ref, baseCommit] = ['HEAD', headCommit];
     else {
       // Only a successful, empty history query permits an unresolved HEAD to serve as an unborn baseline.
-      const rev = execGit(realRepoDir, ['rev-list', '-n', '1', '--all']);
+      const rev = execGit(realRepoDir, ['rev-list', '-n', '1', '--all'], false, 'utf8', env);
       if (rev === null || rev.trim() !== '') return fail('Invalid HEAD', { realRepoDir });
     }
   }
@@ -593,7 +607,7 @@ export function validateReceiptTargetFile(
   return null;
 }
 
-export function collectGitMetadataRoots(realRepoDir) {
+export function collectGitMetadataRoots(realRepoDir, env = process.env) {
   const roots = new Set();
   const add = (p) => {
     if (!p) return;
@@ -601,17 +615,16 @@ export function collectGitMetadataRoots(realRepoDir) {
     roots.add(abs);
     try { roots.add(fs.realpathSync(abs)); } catch {}
   };
-  const gitDirRaw = execGit(realRepoDir, ['rev-parse', '--absolute-git-dir']);
-  if (gitDirRaw) add(gitDirRaw.trim());
-  const commonDirRaw = execGit(realRepoDir, ['rev-parse', '--git-common-dir']);
+  const gitDirRaw = stripTrailingNewline(execGit(realRepoDir, ['rev-parse', '--absolute-git-dir'], false, 'utf8', env));
+  if (gitDirRaw) add(gitDirRaw);
+  const commonDirRaw = stripTrailingNewline(execGit(realRepoDir, ['rev-parse', '--git-common-dir'], false, 'utf8', env));
   if (commonDirRaw) {
-    const cd = commonDirRaw.trim();
-    add(path.isAbsolute(cd) ? cd : path.resolve(realRepoDir, cd));
+    add(path.isAbsolute(commonDirRaw) ? commonDirRaw : path.resolve(realRepoDir, commonDirRaw));
   }
   return [...roots];
 }
 
-export function collectRepoForbiddenRoots(realRepoDir) {
+export function collectRepoForbiddenRoots(realRepoDir, env = process.env) {
   const roots = new Set();
   const add = (p) => {
     if (!p) return;
@@ -620,10 +633,9 @@ export function collectRepoForbiddenRoots(realRepoDir) {
     try { roots.add(fs.realpathSync(abs)); } catch {}
   };
   add(realRepoDir);
-  const gitTopRaw = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
-  const gitTop = gitTopRaw ? gitTopRaw.trim() : null;
+  const gitTop = stripTrailingNewline(execGit(realRepoDir, ['rev-parse', '--show-toplevel'], false, 'utf8', env)) || null;
   if (gitTop) add(gitTop);
-  for (const m of collectGitMetadataRoots(realRepoDir)) add(m);
+  for (const m of collectGitMetadataRoots(realRepoDir, env)) add(m);
 
   // Walk enclosing submodule superprojects (with cycle guard).
   let cur = gitTop || realRepoDir;
@@ -632,20 +644,28 @@ export function collectRepoForbiddenRoots(realRepoDir) {
     const key = caseFoldPath(cur);
     if (seen.has(key)) break;
     seen.add(key);
-    const superRaw = execGit(cur, ['rev-parse', '--show-superproject-working-tree']);
-    const superTop = superRaw ? superRaw.trim() : '';
+    const superTop = stripTrailingNewline(execGit(cur, ['rev-parse', '--show-superproject-working-tree'], false, 'utf8', env));
     if (!superTop) break;
     add(superTop);
-    for (const m of collectGitMetadataRoots(superTop)) add(m);
+    for (const m of collectGitMetadataRoots(superTop, env)) add(m);
     cur = superTop;
   }
   return { gitTop: gitTop ? resolveCanonicalPath(gitTop) : resolveCanonicalPath(realRepoDir), roots: [...roots] };
 }
 
+function throwOrReturnPermission(msg, rethrowAccessDenied) {
+  if (rethrowAccessDenied) {
+    const err = new Error(msg);
+    err.code = 'EACCES';
+    throw err;
+  }
+  return msg;
+}
+
 export function checkExternalPathContainment(
-  absPath, label, realRepoDir, { disallowAncestorOfRepo = false, forbiddenRoots = null } = {}
+  absPath, label, realRepoDir, { disallowAncestorOfRepo = false, forbiddenRoots = null, rethrowAccessDenied = false, env = process.env } = {}
 ) {
-  const { gitTop, roots } = forbiddenRoots ?? collectRepoForbiddenRoots(realRepoDir);
+  const { gitTop, roots } = forbiddenRoots ?? collectRepoForbiddenRoots(realRepoDir, env);
   const resolved = path.resolve(absPath);
   const canonical = resolveCanonicalPath(resolved);
 
@@ -658,31 +678,103 @@ export function checkExternalPathContainment(
     return `${label} must not enclose target repository: ${resolved} (encloses ${gitTop})`;
   }
 
-  let probe = resolved;
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
+  let probe = canonical;
+  let probeStat = null;
+  for (;;) {
+    try {
+      probeStat = fs.statSync(probe);
+      break;
+    } catch (err) {
+      if (isAccessDenied(err)) {
+        return throwOrReturnPermission(
+          `Permission denied checking enclosing repository for ${label} "${resolved}": ${err.message}`,
+          rethrowAccessDenied
+        );
+      }
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+        return `Cannot verify enclosing repository safety for ${label} "${resolved}": ${err instanceof Error ? err.message : String(err)}`;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
   }
-  if (fs.existsSync(probe)) {
-    let probeDir = probe;
-    try { if (!fs.statSync(probe).isDirectory()) probeDir = path.dirname(probe); } catch { probeDir = path.dirname(probe); }
-    const probeTopRaw = execGit(probeDir, ['rev-parse', '--show-toplevel']);
-    if (probeTopRaw) {
-      const probeTop = resolveCanonicalPath(probeTopRaw.trim());
+  if (probeStat) {
+    const probeDir = probeStat.isDirectory() ? probe : path.dirname(probe);
+    const probeTopRes = gitExecRaw(probeDir, ['rev-parse', '--show-toplevel'], env);
+    const rawProbeTop = stripTrailingNewline(probeTopRes.stdout);
+    if (probeTopRes.ok && rawProbeTop) {
+      const probeTop = resolveCanonicalPath(rawProbeTop);
       if (isSameOrSubpath(probeTop, gitTop)) {
         return `${label} must not be inside an enclosing parent repository of target: ${resolved} (enclosing repo ${probeTop})`;
       }
-    }
-    const probeGitDirRaw = execGit(probeDir, ['rev-parse', '--absolute-git-dir']);
-    if (probeGitDirRaw) {
-      const probeGitDir = resolveCanonicalPath(probeGitDirRaw.trim());
+      const probeIntervening = findInterveningDotGitMarker(probeDir, probeTop);
+      if (probeIntervening.blocked) {
+        return throwOrReturnPermission(
+          `Permission denied checking enclosing repository for ${label} "${resolved}": ${probeIntervening.error}`,
+          rethrowAccessDenied
+        );
+      }
+      if (probeIntervening.found || probeIntervening.error) {
+        return `Cannot verify enclosing repository safety for ${label} "${resolved}": corrupt or unreadable Git metadata at "${probeIntervening.markerPath || probeDir}" (skipped during Git discovery in favor of parent repository "${probeTop}")`;
+      }
+      const probeGitDirRes = gitExecRaw(probeDir, ['rev-parse', '--absolute-git-dir'], env);
+      const rawProbeGitDir = stripTrailingNewline(probeGitDirRes.stdout);
+      if (!probeGitDirRes.ok || !rawProbeGitDir) {
+        const isPerm = isGitPermissionFailure(probeGitDirRes, probeDir);
+        const detail = !probeGitDirRes.ok
+          ? formatGitFailure('git rev-parse --absolute-git-dir', probeGitDirRes)
+          : 'git rev-parse --absolute-git-dir returned empty output';
+        const msg = `Cannot verify enclosing repository safety for ${label} "${resolved}": ${detail}`;
+        return isPerm ? throwOrReturnPermission(msg, rethrowAccessDenied) : msg;
+      }
+      const probeGitDir = resolveCanonicalPath(rawProbeGitDir);
       const probeParent = path.dirname(probeGitDir);
       if (
         isSameOrSubpath(probeGitDir, gitTop)
-        || (path.basename(probeGitDir) === '.git' && isSameOrSubpath(probeParent, gitTop))
+        || (caseFoldPath(path.basename(probeGitDir)) === '.git' && isSameOrSubpath(probeParent, gitTop))
       ) {
         return `${label} must not be inside an enclosing parent repository Git directory: ${resolved} (${probeGitDir})`;
+      }
+    } else {
+      const probeGitDirRes = gitExecRaw(probeDir, ['rev-parse', '--absolute-git-dir'], env);
+      const rawProbeGitDir = stripTrailingNewline(probeGitDirRes.stdout);
+      if (probeGitDirRes.ok && rawProbeGitDir) {
+        const probeGitDir = resolveCanonicalPath(rawProbeGitDir);
+        const probeParent = path.dirname(probeGitDir);
+        if (
+          isSameOrSubpath(probeGitDir, gitTop)
+          || (caseFoldPath(path.basename(probeGitDir)) === '.git' && isSameOrSubpath(probeParent, gitTop))
+        ) {
+          return `${label} must not be inside an enclosing parent repository Git directory: ${resolved} (${probeGitDir})`;
+        }
+      }
+      const probeNotGit = inspectNotGitRepoResult(probeDir, probeTopRes);
+      if (probeNotGit.blocked) {
+        return throwOrReturnPermission(
+          `Permission denied checking enclosing repository for ${label} "${resolved}": ${probeNotGit.error}`,
+          rethrowAccessDenied
+        );
+      }
+      if (!probeNotGit.confirmedNonGit) {
+        if (probeTopRes.errorCode === 'ENOENT') {
+          const marker = hasGitMarkerInTree(probeDir);
+          if (marker.blocked) {
+            return throwOrReturnPermission(
+              `Permission denied checking enclosing repository for ${label} "${resolved}": ${marker.error}`,
+              rethrowAccessDenied
+            );
+          }
+          if (marker.found || marker.error) {
+            return `Cannot verify enclosing repository safety for ${label} "${resolved}": Git unavailable`;
+          }
+        } else if (probeNotGit.markerPath || probeNotGit.error) {
+          return `Cannot verify enclosing repository safety for ${label} "${resolved}": corrupt or unreadable Git metadata at "${probeNotGit.markerPath || probeDir}" (${probeNotGit.error || formatGitFailure('git rev-parse --show-toplevel', probeTopRes)})`;
+        } else {
+          const isPerm = isGitPermissionFailure(probeTopRes, probeDir);
+          const msg = `Cannot verify enclosing repository safety for ${label} "${resolved}": ${formatGitFailure('git rev-parse --show-toplevel', probeTopRes)}`;
+          return isPerm ? throwOrReturnPermission(msg, rethrowAccessDenied) : msg;
+        }
       }
     }
   }
@@ -690,14 +782,14 @@ export function checkExternalPathContainment(
 }
 
 function assertSafeExternalFilePath(
-  absPath, label, realRepoDir, forbiddenRoots, { mustExist = false, rethrowAccessDenied = false } = {}
+  absPath, label, realRepoDir, forbiddenRoots, { mustExist = false, rethrowAccessDenied = false, env = process.env } = {}
 ) {
   const symHit = findSymlinkInPath(absPath, { rethrowAccessDenied });
   reqCfg(!symHit, `${label} must not be or traverse a symbolic link: ${symHit}`);
   const typeErr = checkFileTypeIfExists(absPath, label, 'file', { rethrowAccessDenied });
   reqCfg(!typeErr, typeErr);
   if (mustExist) reqCfg(fs.existsSync(absPath), `${label} does not exist: ${absPath}`);
-  const contErr = checkExternalPathContainment(absPath, label, realRepoDir, { forbiddenRoots });
+  const contErr = checkExternalPathContainment(absPath, label, realRepoDir, { forbiddenRoots, rethrowAccessDenied, env });
   reqCfg(!contErr, contErr);
 }
 
@@ -756,13 +848,13 @@ export function resolveExternalContext({
       displayConfig: configPath ?? DEFAULT_CONFIG_PATH, identity: null,
     };
   }
-  const forbiddenRoots = collectRepoForbiddenRoots(realRepoDir);
+  const forbiddenRoots = collectRepoForbiddenRoots(realRepoDir, env);
   let identity = null;
   let absWorkspace = null;
   let ephemeralRoot = null;
   let runtimeDir = null;
   if (useExternal) {
-    identity = detectRepoIdentity(realRepoDir, execGit, { preferredRemote });
+    identity = detectRepoIdentity(realRepoDir, null, { preferredRemote, env });
     const extPaths = resolveExternalPaths({
       repoId: identity.repoId,
       worktreePath: identity.worktreePath,
@@ -778,7 +870,7 @@ export function resolveExternalContext({
     const dirErr = checkFileTypeIfExists(absWorkspace, '--workspace', 'dir', { rethrowAccessDenied });
     reqCfg(!dirErr, dirErr);
     const contErr = checkExternalPathContainment(absWorkspace, '--workspace', realRepoDir, {
-      disallowAncestorOfRepo: true, forbiddenRoots,
+      disallowAncestorOfRepo: true, forbiddenRoots, rethrowAccessDenied, env,
     });
     reqCfg(!contErr, contErr);
     if (!isVolatileExternalAllowed(env)) {
@@ -812,7 +904,7 @@ export function resolveExternalContext({
       else layout = 'custom';
     }
     displayConfig = absConfig;
-    assertSafeExternalFilePath(absConfig, '--config', realRepoDir, forbiddenRoots, { rethrowAccessDenied });
+    assertSafeExternalFilePath(absConfig, '--config', realRepoDir, forbiddenRoots, { rethrowAccessDenied, env });
   } else if (configPath !== undefined) {
     const expandedCfg = normalizeCliPath(configPath, '--config');
     displayConfig = expandedCfg;
@@ -824,7 +916,7 @@ export function resolveExternalContext({
     absBaseConfig = useExternal && !path.isAbsolute(expandedBase)
       ? path.resolve(absWorkspace, expandedBase)
       : path.resolve(expandedBase);
-    assertSafeExternalFilePath(absBaseConfig, '--base-config', realRepoDir, forbiddenRoots, { mustExist: true, rethrowAccessDenied });
+    assertSafeExternalFilePath(absBaseConfig, '--base-config', realRepoDir, forbiddenRoots, { mustExist: true, rethrowAccessDenied, env });
   }
 
   let baselinePath = null;
@@ -835,12 +927,12 @@ export function resolveExternalContext({
     const secondaryName = layout === 'legacy' ? V2_EXT_BASELINE_FILENAME : LEGACY_EXT_BASELINE_FILENAME;
     const primaryCand = path.join(absWorkspace, primaryName);
     const secondaryCand = path.join(absWorkspace, secondaryName);
-    assertSafeExternalFilePath(primaryCand, primaryName, realRepoDir, forbiddenRoots, { rethrowAccessDenied });
+    assertSafeExternalFilePath(primaryCand, primaryName, realRepoDir, forbiddenRoots, { rethrowAccessDenied, env });
     hadBaseline = existsLstatStrict(primaryCand);
     if (!hasBaseConfig || hadBaseline) baselinePath = primaryCand;
     // Enforce the alternate baseline filename too if present, preventing baseline bypass by renaming config files.
     if (existsLstatStrict(secondaryCand)) {
-      assertSafeExternalFilePath(secondaryCand, secondaryName, realRepoDir, forbiddenRoots, { rethrowAccessDenied });
+      assertSafeExternalFilePath(secondaryCand, secondaryName, realRepoDir, forbiddenRoots, { rethrowAccessDenied, env });
       extraBaselinePaths.push(secondaryCand);
     }
   }
@@ -883,12 +975,12 @@ export function resolveReceiptSetting({
 
   const useExternal = workspaceDir !== undefined || Boolean(extCtx?.externalMode);
   if (useExternal) {
-    const ext = extCtx?.externalMode ? extCtx : resolveExternalContext({ realRepoDir, workspaceDir, configPath, env });
+    const ext = extCtx?.externalMode ? extCtx : resolveExternalContext({ realRepoDir, workspaceDir, configPath, env, rethrowAccessDenied });
     absWorkspace = ext.absWorkspace;
     ephemeralRoot = ext.ephemeralRoot ?? ext.absWorkspace;
     forbiddenRoots = ext.forbiddenRoots;
     const localAbs = deriveLocalConfigPath(ext.absConfig);
-    assertSafeExternalFilePath(localAbs, localAbs, realRepoDir, forbiddenRoots, { rethrowAccessDenied });
+    assertSafeExternalFilePath(localAbs, localAbs, realRepoDir, forbiddenRoots, { rethrowAccessDenied, env });
     localLoc = { absConfig: localAbs, displayPath: localAbs };
   } else {
     localLoc = resolveConfigLocation(repoDir, deriveLocalConfigPath(configPath ?? DEFAULT_CONFIG_PATH));
@@ -924,7 +1016,7 @@ export function resolveReceiptSetting({
       resolvedReceipt = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(relBase, normRel);
       const targetErr = validateReceiptTargetFile(resolvedReceipt, 'receiptPath', { externalMode: true, rethrowAccessDenied });
       reqCfg(!targetErr, targetErr);
-      const contErr = checkExternalPathContainment(resolvedReceipt, 'receiptPath', realRepoDir, { forbiddenRoots });
+      const contErr = checkExternalPathContainment(resolvedReceipt, 'receiptPath', realRepoDir, { forbiddenRoots, rethrowAccessDenied, env });
       reqCfg(!contErr, contErr);
     } else {
       resolvedReceipt = expanded;
@@ -960,10 +1052,11 @@ function checkInRepoDisposableFilePath(repoDir, absPath, { insideGitMsg, insideG
     }
   }
   const topRes = execGitStatus(realRepoDir, ['rev-parse', '--show-toplevel']);
-  if (topRes.status !== 0 || !topRes.stdout.trim()) {
+  const rawTop = stripTrailingNewline(topRes.stdout);
+  if (topRes.status !== 0 || !rawTop) {
     return `Refusing to accept path: git rev-parse --show-toplevel failed (exit ${topRes.status}): ${topRes.stderr ?? ''}`.trim();
   }
-  let gitTop = topRes.stdout.trim();
+  let gitTop = rawTop;
   try { gitTop = fs.realpathSync(gitTop); } catch {}
   const caseFold = process.platform === 'darwin' || process.platform === 'win32';
   const rel = path.relative(caseFold ? gitTop.toLowerCase() : gitTop, caseFold ? canonical.toLowerCase() : canonical);
@@ -1193,7 +1286,7 @@ export function collectReceiptProtectedPaths(
 // Deterministically discover and validate the root project-local rules.md / rulesFile (no Markdown parsing).
 export function inspectRulesFile({
   realRepoDir, repoPrefix = '', mode = 'uncommitted', cfg = null, extCtx = null,
-  protectedAbsPaths = [], rethrowAccessDenied = false,
+  protectedAbsPaths = [], rethrowAccessDenied = false, env = process.env,
 } = {}) {
   const externalMode = Boolean(extCtx?.externalMode);
   const declared = typeof cfg?.rulesFile === 'string' ? cfg.rulesFile : null;
@@ -1231,8 +1324,8 @@ export function inspectRulesFile({
 
   let gitTop = null;
   if (!externalMode) {
-    const rawTop = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
-    gitTop = rawTop ? fs.realpathSync(rawTop.trim()) : realRepoDir;
+    const rawTop = stripTrailingNewline(execGit(realRepoDir, ['rev-parse', '--show-toplevel']));
+    gitTop = rawTop ? fs.realpathSync(rawTop) : realRepoDir;
   }
   const gitMetaRoots = externalMode ? [] : collectGitMetadataRoots(realRepoDir);
 
@@ -1255,7 +1348,7 @@ export function inspectRulesFile({
       if (isSameOrSubpath(rtDir, absEntry) || isSameOrSubpath(wtDir, absEntry)) {
         throw new Error(`${label} must not reside inside ephemeral runtime/ or worktrees/: ${absEntry}`);
       }
-      assertSafeExternalFilePath(absEntry, label, realRepoDir, forbiddenRoots, { mustExist: true, rethrowAccessDenied });
+      assertSafeExternalFilePath(absEntry, label, realRepoDir, forbiddenRoots, { mustExist: true, rethrowAccessDenied, env });
       const raw = readRegularFileUtf8(absEntry, label, { checkAncestors: true, rethrowAccessDenied });
       reqCfg(raw !== null, `${label} does not exist: ${absEntry}`);
       const displayRel = normalizeRelPath(path.relative(extCtx.absWorkspace, absEntry));
@@ -1323,7 +1416,7 @@ export function resolveChangeGatesAbsPath(realRepoDir, changeGatesPath, extCtx =
 
 export function loadChangeGatesStrict({
   realRepoDir, changeGatesPath = undefined, expectedChangeHash = undefined,
-  extCtx = null, baselineAbsPaths = [], receiptAbsPath = null,
+  extCtx = null, baselineAbsPaths = [], receiptAbsPath = null, env = process.env,
 } = {}) {
   if (changeGatesPath === undefined) {
     reqCfg(expectedChangeHash === undefined, '--expected-change-hash requires --change-gates');
@@ -1333,7 +1426,7 @@ export function loadChangeGatesStrict({
   const absPath = resolveChangeGatesAbsPath(realRepoDir, changeGatesPath, extCtx);
 
   if (extCtx?.externalMode) {
-    assertSafeExternalFilePath(absPath, '--change-gates', realRepoDir, extCtx.forbiddenRoots, { mustExist: true });
+    assertSafeExternalFilePath(absPath, '--change-gates', realRepoDir, extCtx.forbiddenRoots, { mustExist: true, env });
   } else {
     const symHit = findSymlinkInPath(absPath);
     reqCfg(!symHit, `--change-gates must not be or traverse a symbolic link: ${symHit}`);
@@ -1761,8 +1854,8 @@ function evaluateRatchetInternal(
             if (!giCheck.ok) {
               violations.push(`Weakened ${V2_GITIGNORE_REL}: missing/negated required entries (${[...giCheck.missing, ...giCheck.negations].join(', ')})`);
             } else {
-              const rawTop = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
-              const gitTop = rawTop ? fs.realpathSync(rawTop.trim()) : realRepoDir;
+              const rawTop = stripTrailingNewline(execGit(realRepoDir, ['rev-parse', '--show-toplevel']));
+              const gitTop = rawTop ? fs.realpathSync(rawTop) : realRepoDir;
               const localRel = toGitRootPath(repoPrefix, V2_LOCAL_CONFIG_REL);
               const rtRel = toGitRootPath(repoPrefix, `${V2_RUNTIME_DIR_REL}/receipt.json`);
               if (!gitCheckIgnoreNoIndex(gitTop, localRel) || !gitCheckIgnoreNoIndex(gitTop, rtRel)) {
@@ -1802,7 +1895,7 @@ export function evaluateMonotonicRatchet(
     externalDir = undefined, baseConfigPath = undefined, env = process.env, preferredRemote = null,
   } = {}
 ) {
-  const validation = validateRepoAndBase(repoDir, baseRef, { mode });
+  const validation = validateRepoAndBase(repoDir, baseRef, { mode, env });
   if (!validation.ok) {
     return { detected: false, human_approval_required: false, human_approved: false, violations: [] };
   }
@@ -1873,8 +1966,8 @@ function computeHashInternal(validation) {
 }
 
 // The receipt identifies the verified snapshot by the first 16 hex digits of its SHA-256 digest.
-export function computeWorkingTreeHash(repoDir, baseRef = undefined, { mode = 'uncommitted' } = {}) {
-  const validation = validateRepoAndBase(repoDir, baseRef, { mode });
+export function computeWorkingTreeHash(repoDir, baseRef = undefined, { mode = 'uncommitted', env = process.env } = {}) {
+  const validation = validateRepoAndBase(repoDir, baseRef, { mode, env });
   if (!validation.ok) throw new Error(validation.error);
   return computeHashInternal(validation);
 }
@@ -1896,7 +1989,7 @@ export function evaluateRepoGate({
   changeGatesPath = undefined, expectedChangeHash = undefined,
   cliReceiptPath = undefined,
 } = {}) {
-  const validation = validateRepoAndBase(repoDir, baseRef, { mode });
+  const validation = validateRepoAndBase(repoDir, baseRef, { mode, env });
   if (!validation.ok) return makeReport(validation.resolvedDir, mode, { error: validation.error });
 
   const { resolvedDir, realRepoDir, repoPrefix, baseCommit, baseExists } = validation;
@@ -1954,8 +2047,8 @@ export function evaluateRepoGate({
       if (err?.unsupportedKeysOnly) cfgForRatchet = err.parsedConfig;
     }
     if (!extCtx.externalMode && cfg !== null && inRepoRes.hasV2) {
-      const rawTop = execGit(realRepoDir, ['rev-parse', '--show-toplevel']);
-      const gitTop = rawTop ? fs.realpathSync(rawTop.trim()) : realRepoDir;
+      const rawTop = stripTrailingNewline(execGit(realRepoDir, ['rev-parse', '--show-toplevel']));
+      const gitTop = rawTop ? fs.realpathSync(rawTop) : realRepoDir;
       if (gitCheckIgnoreNoIndex(gitTop, toGitRootPath(repoPrefix, V2_CONFIG_REL))) {
         const igMsg = `${V2_CONFIG_REL} is matched by .gitignore (must be tracked and unignored)`;
         cfgError = cfgError ? `${cfgError}; ${igMsg}` : igMsg;
@@ -2047,7 +2140,7 @@ export function evaluateRepoGate({
     }
     const protectedForRules = [...baselineAbsPaths, ...(receiptAbsPath ? [receiptAbsPath] : []), ...(changeGatesAbs ? [changeGatesAbs] : [])];
     const rulesInfo = inspectRulesFile({
-      realRepoDir, repoPrefix, mode, cfg: cfg ?? cfgForRatchet, extCtx, protectedAbsPaths: protectedForRules,
+      realRepoDir, repoPrefix, mode, cfg: cfg ?? cfgForRatchet, extCtx, protectedAbsPaths: protectedForRules, env,
     });
     if (receiptAbsPath) {
       const targetErr = validateReceiptTargetFile(receiptAbsPath, 'receiptPath', {
@@ -2086,7 +2179,7 @@ export function evaluateRepoGate({
       try {
         const cg = loadChangeGatesStrict({
           realRepoDir, changeGatesPath, expectedChangeHash, extCtx,
-          baselineAbsPaths: receiptProtectedPaths, receiptAbsPath,
+          baselineAbsPaths: receiptProtectedPaths, receiptAbsPath, env,
         });
         if (cg) {
           changeExtras.change_gates_hash = cg.hash;
