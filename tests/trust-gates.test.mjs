@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildSanitizedGitEnv, detectRepoIdentity, isImmutableRef, normalizeRepoId } from '../skills/trust-gates/scripts/setup-utils.mjs';
+import { buildSanitizedGitEnv, detectRepoIdentity, isGitPermissionFailure, isImmutableRef, normalizeRepoId } from '../skills/trust-gates/scripts/setup-utils.mjs';
 import { inspectSetup } from '../skills/trust-gates/scripts/inspect-setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2946,7 +2946,10 @@ describe('OFIDD-aligned .trust-gates/ v2 state root, inspect-setup, and legacy m
         const res = runCli(INSPECT_SETUP, ['--repo', target, ...extraArgs], { env });
         assert.equal(res.status, 1);
         assert.equal(res.json.state, 'broken');
-        assert.ok(res.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r) && /not a git repository/i.test(r)), res.json.reasons.join('; '));
+        assert.ok(
+          res.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r) && /not a git repository|gitfile does not point to a valid repository|git rev-parse/i.test(r)),
+          res.json.reasons.join('; ')
+        );
       }
       const gcRes = runCli(GATE_CHECK, ['--repo', target], { env });
       assert.equal(gcRes.status, 1);
@@ -3291,6 +3294,15 @@ describe('OFIDD-aligned .trust-gates/ v2 state root, inspect-setup, and legacy m
         const blockedWt = inspectSetup({ repoDir: sbWt, env });
         assert.equal(blockedWt.state, 'blocked');
         assert.equal(blockedWt.sandboxBlocked, true);
+        // Verify both Git 2.48+ Linux and legacy macOS gitfile stderr formats directly across platforms
+        assert.equal(
+          isGitPermissionFailure({ stderr: `fatal: gitfile does not point to a valid repository: ${path.join(sbWt, '.git')}\n` }, sbWt),
+          true
+        );
+        assert.equal(
+          isGitPermissionFailure({ stderr: `fatal: gitfile does not point to a valid repository: ${path.join(staleWt, '.git')}\n` }, staleWt),
+          false
+        );
       } finally {
         for (const [p, mode] of restoreModes.reverse()) {
           try { fs.chmodSync(p, mode); } catch {}

@@ -142,19 +142,39 @@ export function isGitPermissionFailure(res, targetDir = null) {
   if (res.errorCode === 'EACCES' || res.errorCode === 'EPERM') return true;
   const stderr = String(res.stderr || '');
   if (/permission denied|operation not permitted/i.test(stderr)) return true;
-  // Linked worktree gitfiles pointing to a sandbox-blocked gitdir report:
-  //   fatal: not a git repository: <target>
-  // Probe <target> (and <target>/HEAD) to distinguish EACCES/EPERM from deleted/moved ENOENT.
-  const m = stderr.match(/not a git repository:\s*([^\r\n]+)/i);
-  if (m && m[1]) {
-    const rawTarget = m[1].trim();
-    const candidate = path.isAbsolute(rawTarget) ? rawTarget : (targetDir ? path.resolve(targetDir, rawTarget) : rawTarget);
+  const probeGitdirTarget = (rawTarget, baseDir) => {
+    const candidate = path.isAbsolute(rawTarget) ? rawTarget : (baseDir ? path.resolve(baseDir, rawTarget) : rawTarget);
     for (const p of [candidate, path.join(candidate, 'HEAD')]) {
       try {
         fs.accessSync(p, fs.constants.R_OK);
       } catch (err) {
         if (isAccessDeniedError(err)) return true;
       }
+    }
+    return false;
+  };
+  // Linked worktree gitfiles pointing to a sandbox-blocked gitdir report either:
+  //   fatal: not a git repository: <target>                               (older Git / macOS)
+  //   fatal: gitfile does not point to a valid repository: <gitfile>      (Git 2.48+ / Linux)
+  // Probe <target> (and <target>/HEAD) to distinguish EACCES/EPERM from deleted/moved ENOENT.
+  const directMatch = stderr.match(/not a git repository: ([^\r\n]+)/i);
+  if (directMatch && directMatch[1]) {
+    if (probeGitdirTarget(directMatch[1], targetDir)) return true;
+  }
+  const gitfileMatch = stderr.match(/gitfile does not point to a valid repository: ([^\r\n]+)/i);
+  if (gitfileMatch && gitfileMatch[1]) {
+    const rawGitfile = gitfileMatch[1];
+    const gitfilePath = path.isAbsolute(rawGitfile)
+      ? rawGitfile
+      : (targetDir ? path.resolve(targetDir, rawGitfile) : rawGitfile);
+    try {
+      const content = fs.readFileSync(gitfilePath, 'utf8');
+      const gdMatch = content.match(/^gitdir:\s*([^\r\n]+)/m);
+      if (gdMatch && gdMatch[1]) {
+        if (probeGitdirTarget(gdMatch[1], path.dirname(gitfilePath))) return true;
+      }
+    } catch (err) {
+      if (isAccessDeniedError(err)) return true;
     }
   }
   return false;
