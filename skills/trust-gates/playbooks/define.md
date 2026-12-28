@@ -12,7 +12,7 @@ Works **standalone** in any repository (zero external governance framework requi
 ## Step 1: Gather Context & Inspect Baseline Read-Only
 
 1. Read whatever context is currently available — standalone (Issue description, design notes, PR intent, conversation requirements) or upstream-supplied alignment materials. Do not require a fixed upstream document layout.
-2. Inspect the repository, test tooling, and existing baseline gates (`trust-gates.json` / CI workflows / test suites) read-only so new change gates complement rather than duplicate existing checks.
+2. Inspect the repository, optional project-local `rules.md` / `rulesFile` (per [harness/project-config.md §5](../harness/project-config.md#5-deterministic-project-local-authoring-rules-rulesfile--rulesmd) and [gate rules §5](../references/gate-rules.md#5-project-local-authoring-rules-scope-precedence--non-overridable-floor)), test tooling, and existing baseline gates (`<state-root>/config.json` / CI workflows / test suites) read-only so new change gates honor project authoring boundaries and complement rather than duplicate existing checks.
 3. If critical acceptance behavior is ambiguous or contradictory, clarify with the human owner (or upstream caller) before writing gates — never guess expected behavior.
 
 ## Step 2: Derive Falsifiable Per-Change Gates
@@ -26,10 +26,10 @@ Keep each check **falsifiable** (clear exit code / assertion / observable thresh
 
 ## Step 3: Write Outside Git Tracking & Lock `change_gates_hash`
 
-1. Write the per-change gate spec as JSON (`{ "version": 1, "gates": [ { "id": "CHG:...", "command": "...", "budgetMs": 15000 } ] }`; see [gate rules §4](../references/gate-rules.md#4-per-change-acceptance-gates---change-gates---expected-change-hash)) — **never** edit `trust-gates.json` mid-feature for temporary per-change checks:
-   - *In-repo*: write to a gitignored path (e.g., `.trust-gates/change-gates.json` after ensuring `.trust-gates/` is in `.gitignore`, or a caller-provided gitignored/external path). Keep any disposable helper scripts in the same ignored location.
-   - *External `--workspace` mode*: write inside `<ext-dir>` (e.g., `<ext-dir>/change-gates.json`), keeping **0 files** inside `<target>` and `.git/`.
-2. Validate the file and compute its locked `change_gates_hash` read-only with `gate-check.mjs`:
-   - In-repo: `node <gate-check.mjs> --repo <target> --change-gates <path>`
-   - External: `node <gate-check.mjs> --repo <target> --workspace <ext-dir> --change-gates <path>`
+1. Write the per-change gate spec conforming to [`change-gates.schema.json`](../assets/templates/change-gates.schema.json) (`{ "version": 1, "gates": [ { "id": "CHG:...", "command": "...", "budgetMs": 15000 } ] }`; see [gate rules §4](../references/gate-rules.md#4-per-change-acceptance-gates---change-gates---expected-change-hash)) — **never** edit `<state-root>/config.json` mid-feature for temporary per-change checks:
+   - *In-repo*: write inside the ignored `.trust-gates/runtime/` directory (e.g., `.trust-gates/runtime/change-gates.json`, automatically ignored by `.trust-gates/.gitignore`) or a caller-provided gitignored/external path. Keep any disposable helper scripts in the same ignored runtime directory so they never dirty `working_tree_hash`.
+   - *External mode*: write inside the active worktree's `<external-dir>/runtime/` (or `<external-dir>/worktrees/<worktree-key>/runtime/`), keeping **0 files** inside `<target>` and `.git/`.
+2. Validate the file and compute its locked `change_gates_hash` read-only with [`gate-check.mjs`](../scripts/gate-check.mjs):
+   - In-repo: `node <trust-gates-skill-dir>/scripts/gate-check.mjs --repo <target> --change-gates <path>`
+   - External: `node <trust-gates-skill-dir>/scripts/gate-check.mjs --repo <target> --external [--workspace <ext-dir>] --change-gates <path>`
 3. Record and confirm the gate list + returned 16-hex `change_gates_hash` with the human owner (or return them to the upstream caller) before implementation starts. Pass both `--change-gates <path>` and `--expected-change-hash <hash>` to [`verify`](verify.md) at Checkpoint 2 so silent mid-feature edits fail closed.
