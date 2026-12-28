@@ -9,7 +9,7 @@ Goal: Give any repo — existing codebase or Day-0 empty/pre-code repo — fast,
 
 ## Context Resolution & Prompting
 
-Before asking the owner anything, resolve what is already established by the user's request, repository context, or calling workflow:
+Before asking the owner anything, resolve storage mode (and any external `--workspace` path), `receiptPath`, and explicit owner choices from the user's request, repository context, or calling workflow first — then load optional project-local `rules.md` for that resolved mode's authoring conventions (see [gate rules §5](../references/gate-rules.md#5-project-local-authoring-rules-optional); `rules.md` never settles storage mode, target-repo write authorization, or baseline invariant confirmation):
 
 - **Inherit resolved choices**: Never re-ask a decision that context already settles — including **storage mode** (in-repo vs. external `--workspace`), **receipt location** (`receiptPath`), or concrete Path A baseline invariants that the human owner already explicitly specified.
 - **Keep implementation defaults quiet**: Do not interrupt the owner to choose low-level plumbing (`receiptPath` or bundled Node starter pack vs. native repository tooling). Default `receiptPath` to `null` (stdout-only) unless context specifies a gitignored or external path, and pick the runner tooling that fits the repository cleanly unless genuinely ambiguous or explicitly requested.
@@ -19,7 +19,7 @@ Before asking the owner anything, resolve what is already established by the use
 
 ### Step 1: Classify Repo & Confirm Core Invariants
 
-Inspect layout, tooling, and runtime surfaces read-only. Name **3-5 non-negotiable invariants** (main happy path against built artifacts, backward compatibility, contract/safety boundaries) and **confirm the invariants with the human owner** before locking them into repo gates — skipping confirmation only when the human owner already explicitly specified those concrete baseline invariants (generic setup defaults or a calling workflow never waive human confirmation of baseline invariants).
+Inspect layout, tooling, and runtime surfaces read-only. Name **3-5 non-negotiable invariants** (main happy path against built artifacts, backward compatibility, contract/safety boundaries) and **confirm the invariants with the human owner** before locking them into repo gates — skipping confirmation only when the human owner already explicitly specified those concrete baseline invariants (generic setup defaults, a calling workflow, or project-local `rules.md` never waive human confirmation of baseline invariants).
 
 ### Step 2: Pick a Lean Stack Profile (`L0 <= 5s`, `L1 <= 60s`)
 
@@ -36,7 +36,7 @@ Inspect layout, tooling, and runtime surfaces read-only. Name **3-5 non-negotiab
 Select the [Node starter pack](../assets/node/) (when Node >= 20 is available and fits the repo cleanly) or the repo's native tooling automatically per [Context Resolution & Prompting](#context-resolution--prompting), prompting only if genuinely ambiguous or explicitly requested. For Node, copy both scripts into `scripts/` and tailor `trust-gates.example.json` as `trust-gates.json` (wire verification into CI where applicable) — or, when zero files may be added to `<target>`, run `node <trust-gates-skill-dir>/assets/node/run-gates.mjs --repo <target> --workspace <ext-dir>` directly (adding `--allow-empty-gates` only when no `gates` array is declared; see [gate rules §3](../references/gate-rules.md#3-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv2)).
 
 1. Implement the ratchet check and tree hash in `scripts/gate-check.*` using the [gate rules](../references/gate-rules.md). Stop on invalid inputs or unauthorized gate changes. Unapproved weakening must exit `2`.
-2. In `scripts/verify.*`, run the ratchet check before the repo's L0/L1 gates. Fail closed on missing config, omitted `gates`, or unexpected skipped tests (allow explicit `"gates": []` for Day-0 empty repos, emitting `empty_gates: true`). Emit a `trust-gates/receipt/v2` receipt with the tree hash, gate durations, and budgets. Keep `"receiptPath": null` for stdout-only, or point it to a gitignored path (e.g., `.trust-gates/receipt.json`) after adding that path to `.gitignore` (see [gate rules §3](../references/gate-rules.md#3-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv2)).
+2. In `scripts/verify.*`, run the ratchet check before the repo's L0/L1 gates. Fail closed on missing config, omitted `gates`, or unexpected skipped tests (allow explicit `"gates": []` for Day-0 empty repos, emitting `empty_gates: true`). Emit a `trust-gates/receipt/v2` receipt with the tree hash, gate durations, and budgets. Keep `"receiptPath": null` for stdout-only, or point it to a gitignored scratch path (e.g., `.trust-gates/runtime/receipt.json`) following [gate rules §3](../references/gate-rules.md#3-tree-bound-receipt-working_tree_hash-trust-gatesreceiptv2) and [§5](../references/gate-rules.md#5-project-local-authoring-rules-optional).
 
 ### Step 4: Red-Green Proof
 

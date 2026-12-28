@@ -12,7 +12,7 @@ Works **standalone** in any repository (zero external governance framework requi
 ## Step 1: Gather Context & Inspect Baseline Read-Only
 
 1. Read whatever context is currently available — standalone (Issue description, design notes, PR intent, conversation requirements) or upstream-supplied alignment materials. Do not require a fixed upstream document layout.
-2. Inspect the repository, test tooling, and existing baseline gates (`trust-gates.json` / CI workflows / test suites) read-only so new change gates complement rather than duplicate existing checks.
+2. Inspect the repository, optional project-local `rules.md` (see [gate rules §5](../references/gate-rules.md#5-project-local-authoring-rules-optional)), test tooling, and existing baseline gates (`trust-gates.json` / CI workflows / test suites) read-only so new change gates honor project authoring boundaries and complement rather than duplicate existing checks.
 3. If critical acceptance behavior is ambiguous or contradictory, clarify with the human owner (or upstream caller) before writing gates — never guess expected behavior.
 
 ## Step 2: Derive Falsifiable Per-Change Gates
@@ -27,7 +27,7 @@ Keep each check **falsifiable** (clear exit code / assertion / observable thresh
 ## Step 3: Write Outside Git Tracking & Lock `change_gates_hash`
 
 1. Write the per-change gate spec as JSON (`{ "version": 1, "gates": [ { "id": "CHG:...", "command": "...", "budgetMs": 15000 } ] }`; see [gate rules §4](../references/gate-rules.md#4-per-change-acceptance-gates---change-gates---expected-change-hash)) — **never** edit `trust-gates.json` mid-feature for temporary per-change checks:
-   - *In-repo*: write to a gitignored path (e.g., `.trust-gates/change-gates.json` after ensuring `.trust-gates/` is in `.gitignore`, or a caller-provided gitignored/external path). Keep any disposable helper scripts in the same ignored location.
+   - *In-repo*: write to a gitignored scratch path (e.g., `.trust-gates/runtime/change-gates.json` inside an ignored scratch directory — or a caller-provided gitignored/external path — per [gate rules §5](../references/gate-rules.md#5-project-local-authoring-rules-optional)). Keep any disposable helper scripts in the same ignored scratch directory so they remain untracked and gitignored.
    - *External `--workspace` mode*: write inside `<ext-dir>` (e.g., `<ext-dir>/change-gates.json`), keeping **0 files** inside `<target>` and `.git/`.
 2. Validate the file and compute its locked `change_gates_hash` read-only with `gate-check.mjs`:
    - In-repo: `node <gate-check.mjs> --repo <target> --change-gates <path>`

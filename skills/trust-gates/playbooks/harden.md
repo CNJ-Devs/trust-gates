@@ -5,7 +5,7 @@ Goal: Encode recurring failures — or promoted `promote:gate` invariants from [
 ## Step 1: Root-Cause & Layer Selection
 
 1. Identify the concrete gap: either why L0/L1 missed an observed failure (missing invariant, mock hiding runtime behavior, skipped test exiting `0`), or which invariant validated by a `promote:gate` check from [`verify`](verify.md) should guard future changes permanently.
-2. Prefer **L0 static checks** (`< 1s` per check, `<= 5s` total for L0). Use **L1 real-artifact E2E** when protocol, wiring, or state behavior requires it.
+2. Prefer **L0 static checks** (`< 1s` per check, `<= 5s` total for L0, unless an explicit project budget override applies per [gate rules §5](../references/gate-rules.md#5-project-local-authoring-rules-optional)). Use **L1 real-artifact E2E** when protocol, wiring, or state behavior requires it, honoring any repository invocation conventions in optional project-local `rules.md`.
 
 ## Step 2: Admission & False-Positive Check
 

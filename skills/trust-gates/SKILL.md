@@ -22,7 +22,7 @@ Verify deterministic outcomes rather than micromanaging process: keep existing i
 
 ## Choose Your Mode
 
-Load the matching playbook plus [references/gate-rules.md](references/gate-rules.md):
+Load the matching playbook plus [references/gate-rules.md](references/gate-rules.md) (and any optional project-local `rules.md` per [gate rules §5](references/gate-rules.md#5-project-local-authoring-rules-optional)):
 
 | Mode | When to Use | Playbook |
 | :--- | :--- | :--- |
@@ -36,4 +36,4 @@ Load the matching playbook plus [references/gate-rules.md](references/gate-rules
 
 1. **Fresh tree-bound receipt**: Run configured baseline (and any locked per-change) gates after the final edit and bind the report to `working_tree_hash` (plus `change_gates_hash` when `--change-gates` is used).
 2. **Fail closed**: Enforce every pre-flight, config, path-isolation, anti-fake-green, and hash-lock check in [references/gate-rules.md](references/gate-rules.md) — never bypass missing config, invalid `--change-gates`, or mismatched `--expected-change-hash`.
-3. **Never bypass**: Never use `.skip(`, `.only(`, `@ts-ignore`, `--no-verify`, weakened assertions, swapped commands, or unreviewed edits to locked `change-gates.json` to turn checks green.
+3. **Never bypass**: Never use `.skip(`, `.only(`, `@ts-ignore`, `--no-verify`, weakened assertions, swapped commands, unreviewed edits to locked `change-gates.json`, or project-local `rules.md` overrides to turn checks green or waive execution/authorization invariants.

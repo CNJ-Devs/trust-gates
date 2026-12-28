@@ -4,7 +4,7 @@ Goal: Keep gates fast, minimal, and trustworthy; maximize faults caught per unit
 
 ## When to Trigger
 
-Trigger when `over_budget_gates` / `prune_recommended` fires, any check flakes, combined local L0 + L1 time exceeds 65s (`L0 <= 5s`, `L1 <= 60s`), or gate scripts/rules show structural bloat or duplicated rules drifting across files.
+Trigger when `over_budget_gates` / `prune_recommended` fires, any check flakes, combined local L0 + L1 time exceeds target budgets (default `L0 <= 5s`, `L1 <= 60s`, or explicit project overrides declared in optional `rules.md` per [gate rules §5](../references/gate-rules.md#5-project-local-authoring-rules-optional)), or gate scripts/rules show structural bloat or duplicated rules drifting across files.
 
 ## Step 1: Fix or Quarantine Flaky Gates
 
