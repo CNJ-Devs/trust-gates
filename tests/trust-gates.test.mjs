@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isImmutableRef, normalizeRepoId } from '../skills/trust-gates/scripts/setup-utils.mjs';
+import { buildSanitizedGitEnv, detectRepoIdentity, isImmutableRef, normalizeRepoId } from '../skills/trust-gates/scripts/setup-utils.mjs';
+import { inspectSetup } from '../skills/trust-gates/scripts/inspect-setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -2899,5 +2900,402 @@ describe('OFIDD-aligned .trust-gates/ v2 state root, inspect-setup, and legacy m
     assert.equal(badGiChk.status, 1);
     assert.equal(badGiChk.json.gate_weakening.detected, false);
     assert.match(badGiChk.json.config_error, /negating|effectively ignore/i);
+  });
+
+  it('fails closed on stale/malformed .git gitfiles and corrupt .git directories across setup discovery and external containment (issue #20)', () => {
+    const root = makeTempDir('tg-broken-git-');
+    const tgHome = path.join(root, 'tg-home');
+    fs.mkdirSync(tgHome, { recursive: true });
+    const env = { TRUST_GATES_HOME: tgHome, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' };
+
+    // 1. Clean non-Git directory fails closed with Not a Git work-tree (not corrupt metadata),
+    //    while intact Git repo and intact linked worktree preserve repoId/repoKey/worktreeKey.
+    const plainDir = path.join(root, 'plain-non-git');
+    fs.mkdirSync(plainDir, { recursive: true });
+    const plainInsp = runCli(INSPECT_SETUP, ['--repo', plainDir], { env });
+    assert.equal(plainInsp.status, 1);
+    assert.equal(plainInsp.json.state, 'broken');
+    assert.ok(plainInsp.json.reasons.some(r => /Not a Git work-tree/i.test(r)), plainInsp.json.reasons.join('; '));
+    assert.ok(!plainInsp.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), plainInsp.json.reasons.join('; '));
+    assert.throws(() => detectRepoIdentity(fs.realpathSync(plainDir)), /Not a Git work-tree/i);
+
+    const validRepo = initRepo(path.join(root, 'valid-repo'), { 'README.md': '# valid\n' });
+    git(validRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/issue20-demo.git']);
+    const validWt = path.join(root, 'valid-wt');
+    git(validRepo, ['worktree', 'add', '-b', 'wt-branch', validWt]);
+    const validMainInsp = runCli(INSPECT_SETUP, ['--repo', validRepo, '--external'], { env });
+    assert.equal(validMainInsp.status, 0, validMainInsp.stderr);
+    assert.equal(validMainInsp.json.state, 'uninitialized');
+    assert.equal(validMainInsp.json.external.repoId, 'github.com/example-org/issue20-demo');
+    assert.equal(validMainInsp.json.external.isLinkedWorktree, false);
+    const validWtInsp = runCli(INSPECT_SETUP, ['--repo', validWt, '--external'], { env });
+    assert.equal(validWtInsp.status, 0, validWtInsp.stderr);
+    assert.equal(validWtInsp.json.state, 'uninitialized');
+    assert.equal(validWtInsp.json.external.repoId, 'github.com/example-org/issue20-demo');
+    assert.equal(validWtInsp.json.external.repoKey, validMainInsp.json.external.repoKey);
+    assert.equal(validWtInsp.json.external.isLinkedWorktree, true);
+    assert.ok(validWtInsp.json.external.worktreeKey);
+
+    // 2. Stale/dangling .git gitfile (moved/deleted primary worktree) + nested subdirectory fail closed in both modes
+    const staleWt = path.join(root, 'stale-wt');
+    const staleSub = path.join(staleWt, 'src/nested');
+    fs.mkdirSync(staleSub, { recursive: true });
+    fs.writeFileSync(path.join(staleWt, '.git'), `gitdir: ${path.join(root, 'deleted-main/.git/worktrees/stale-wt')}\n`, 'utf8');
+    for (const target of [staleWt, staleSub]) {
+      for (const extraArgs of [[], ['--external']]) {
+        const res = runCli(INSPECT_SETUP, ['--repo', target, ...extraArgs], { env });
+        assert.equal(res.status, 1);
+        assert.equal(res.json.state, 'broken');
+        assert.ok(res.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r) && /not a git repository/i.test(r)), res.json.reasons.join('; '));
+      }
+      const gcRes = runCli(GATE_CHECK, ['--repo', target], { env });
+      assert.equal(gcRes.status, 1);
+      assert.match(gcRes.json.error, /Corrupt or unreadable Git metadata/i);
+    }
+    assert.throws(() => detectRepoIdentity(fs.realpathSync(staleWt)), /Corrupt or unreadable Git metadata/i);
+
+    // 3. Malformed .git gitfile fails closed
+    const badGitfile = path.join(root, 'malformed-gitfile');
+    fs.mkdirSync(badGitfile, { recursive: true });
+    fs.writeFileSync(path.join(badGitfile, '.git'), 'not-a-valid-gitfile\n', 'utf8');
+    const badRes = runCli(INSPECT_SETUP, ['--repo', badGitfile, '--external'], { env });
+    assert.equal(badRes.status, 1);
+    assert.equal(badRes.json.state, 'broken');
+    assert.ok(badRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), badRes.json.reasons.join('; '));
+    assert.throws(() => detectRepoIdentity(fs.realpathSync(badGitfile)), /Corrupt or unreadable Git metadata/i);
+
+    // 4. Corrupt/empty .git/ directory (missing HEAD) + nested subdirectory fail closed in both modes
+    const emptyGitDir = path.join(root, 'empty-git-dir');
+    const emptyGitSub = path.join(emptyGitDir, 'pkg');
+    fs.mkdirSync(path.join(emptyGitDir, '.git'), { recursive: true });
+    fs.mkdirSync(emptyGitSub, { recursive: true });
+    for (const target of [emptyGitDir, emptyGitSub]) {
+      for (const extraArgs of [[], ['--external']]) {
+        const res = runCli(INSPECT_SETUP, ['--repo', target, ...extraArgs], { env });
+        assert.equal(res.status, 1);
+        assert.equal(res.json.state, 'broken');
+        assert.ok(res.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), res.json.reasons.join('; '));
+      }
+    }
+    assert.throws(() => detectRepoIdentity(fs.realpathSync(emptyGitDir)), /Corrupt or unreadable Git metadata/i);
+
+    // 5. Corrupt .git/ with invalid HEAD fails closed
+    const corruptHeadDir = path.join(root, 'corrupt-head-dir');
+    fs.mkdirSync(path.join(corruptHeadDir, '.git/objects'), { recursive: true });
+    fs.mkdirSync(path.join(corruptHeadDir, '.git/refs'), { recursive: true });
+    fs.writeFileSync(path.join(corruptHeadDir, '.git/HEAD'), 'garbage\n', 'utf8');
+    const corruptHeadRes = runCli(INSPECT_SETUP, ['--repo', corruptHeadDir], { env });
+    assert.equal(corruptHeadRes.status, 1);
+    assert.equal(corruptHeadRes.json.state, 'broken');
+    assert.ok(corruptHeadRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), corruptHeadRes.json.reasons.join('; '));
+
+    // 6. Dangling .git symlink fails closed on POSIX
+    if (process.platform !== 'win32') {
+      const symGitDir = path.join(root, 'dangling-sym-git');
+      fs.mkdirSync(symGitDir, { recursive: true });
+      fs.symlinkSync(path.join(root, 'missing-git-target'), path.join(symGitDir, '.git'));
+      const symRes = runCli(INSPECT_SETUP, ['--repo', symGitDir, '--external'], { env });
+      assert.equal(symRes.status, 1);
+      assert.equal(symRes.json.state, 'broken');
+      assert.ok(symRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), symRes.json.reasons.join('; '));
+    }
+
+    // 7. External workspace placed under broken .git/ or stale .git gitfile fails closed on containment check
+    const brokenExtHolder = path.join(root, 'broken-ext-holder');
+    fs.mkdirSync(path.join(brokenExtHolder, '.git'), { recursive: true });
+    const extUnderBroken = path.join(brokenExtHolder, 'ext-ws');
+    fs.mkdirSync(extUnderBroken, { recursive: true });
+    const unsafeExtInsp = runCli(INSPECT_SETUP, ['--repo', validRepo, '--workspace', extUnderBroken], { env });
+    assert.equal(unsafeExtInsp.status, 1);
+    assert.equal(unsafeExtInsp.json.state, 'broken');
+    assert.equal(unsafeExtInsp.json.external.safety.safe, false);
+    assert.match(unsafeExtInsp.json.external.safety.reason, /corrupt or unreadable Git metadata/i);
+    const unsafeExtGc = runCli(GATE_CHECK, ['--repo', validRepo, '--workspace', extUnderBroken], { env });
+    assert.equal(unsafeExtGc.status, 1);
+    assert.match(unsafeExtGc.json.error, /corrupt or unreadable Git metadata/i);
+
+    const extUnderStale = path.join(staleWt, 'ext-ws');
+    fs.mkdirSync(extUnderStale, { recursive: true });
+    const unsafeStaleExt = runCli(INSPECT_SETUP, ['--repo', validRepo, '--workspace', extUnderStale], { env });
+    assert.equal(unsafeStaleExt.status, 1);
+    assert.equal(unsafeStaleExt.json.state, 'broken');
+    assert.equal(unsafeStaleExt.json.external.safety.safe, false);
+
+    // 8. Broken .git/ or dangling .git symlink nested inside a VALID enclosing Git repo must fail closed (never inherit parent)
+    const outerRepo = initRepo(path.join(root, 'outer-valid-repo'), { 'README.md': '# outer\n' });
+    const validSub = path.join(outerRepo, 'packages/app');
+    fs.mkdirSync(validSub, { recursive: true });
+    const validSubRes = runCli(INSPECT_SETUP, ['--repo', validSub], { env });
+    assert.equal(validSubRes.status, 0, validSubRes.stderr);
+    assert.equal(validSubRes.json.state, 'uninitialized');
+
+    const validNestedRepo = initRepo(path.join(outerRepo, 'nested-valid'), { 'README.md': '# nested\n' });
+    const validNestedRes = runCli(INSPECT_SETUP, ['--repo', validNestedRepo], { env });
+    assert.equal(validNestedRes.status, 0, validNestedRes.stderr);
+    assert.equal(validNestedRes.json.state, 'uninitialized');
+
+    const nestedEmptyGit = path.join(outerRepo, 'nested-empty-git');
+    const nestedEmptySub = path.join(nestedEmptyGit, 'src');
+    fs.mkdirSync(path.join(nestedEmptyGit, '.git'), { recursive: true });
+    fs.mkdirSync(nestedEmptySub, { recursive: true });
+    for (const target of [nestedEmptyGit, nestedEmptySub]) {
+      const res = runCli(INSPECT_SETUP, ['--repo', target], { env });
+      assert.equal(res.status, 1);
+      assert.equal(res.json.state, 'broken');
+      assert.ok(res.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r) && /parent repository/i.test(r)), res.json.reasons.join('; '));
+      const gcRes = runCli(GATE_CHECK, ['--repo', target], { env });
+      assert.equal(gcRes.status, 1);
+      assert.match(gcRes.json.error, /Corrupt or unreadable Git metadata/i);
+    }
+
+    const nestedCorruptHead = path.join(outerRepo, 'nested-corrupt-head');
+    fs.mkdirSync(path.join(nestedCorruptHead, '.git/objects'), { recursive: true });
+    fs.mkdirSync(path.join(nestedCorruptHead, '.git/refs'), { recursive: true });
+    fs.writeFileSync(path.join(nestedCorruptHead, '.git/HEAD'), 'garbage\n', 'utf8');
+    const nestedCorruptRes = runCli(INSPECT_SETUP, ['--repo', nestedCorruptHead, '--external'], { env });
+    assert.equal(nestedCorruptRes.status, 1);
+    assert.equal(nestedCorruptRes.json.state, 'broken');
+    assert.ok(nestedCorruptRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), nestedCorruptRes.json.reasons.join('; '));
+
+    if (process.platform !== 'win32') {
+      const nestedSymGit = path.join(outerRepo, 'nested-dangling-sym');
+      const nestedSymSrc = path.join(nestedSymGit, 'src');
+      fs.mkdirSync(nestedSymSrc, { recursive: true });
+      fs.symlinkSync(path.join(root, 'missing-nested-git'), path.join(nestedSymGit, '.git'));
+      const nestedSymRes = runCli(INSPECT_SETUP, ['--repo', nestedSymSrc], { env });
+      assert.equal(nestedSymRes.status, 1);
+      assert.equal(nestedSymRes.json.state, 'broken');
+      assert.ok(nestedSymRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), nestedSymRes.json.reasons.join('; '));
+    }
+
+    const extUnderNestedBroken = path.join(nestedEmptyGit, 'ext-ws');
+    fs.mkdirSync(extUnderNestedBroken, { recursive: true });
+    const unsafeNestedExt = runCli(INSPECT_SETUP, ['--repo', validRepo, '--workspace', extUnderNestedBroken], { env });
+    assert.equal(unsafeNestedExt.status, 1);
+    assert.equal(unsafeNestedExt.json.state, 'broken');
+    assert.equal(unsafeNestedExt.json.external.safety.safe, false);
+    assert.match(unsafeNestedExt.json.external.safety.reason, /corrupt or unreadable Git metadata/i);
+
+    if (process.platform !== 'win32') {
+      const outerTrailingSpace = initRepo(path.join(root, 'outer-space '), { 'README.md': '# space\n' });
+      const spaceValidInsp = runCli(INSPECT_SETUP, ['--repo', outerTrailingSpace], { env });
+      assert.equal(spaceValidInsp.status, 0, spaceValidInsp.stderr);
+      assert.equal(spaceValidInsp.json.state, 'uninitialized');
+      const spaceNestedBroken = path.join(outerTrailingSpace, 'nested-empty');
+      const spaceExtWs = path.join(spaceNestedBroken, 'ext-ws');
+      fs.mkdirSync(path.join(spaceNestedBroken, '.git'), { recursive: true });
+      fs.mkdirSync(spaceExtWs, { recursive: true });
+      const spaceUnsafeExt = runCli(INSPECT_SETUP, ['--repo', validRepo, '--workspace', spaceExtWs], { env });
+      assert.equal(spaceUnsafeExt.status, 1);
+      assert.equal(spaceUnsafeExt.json.state, 'broken');
+      assert.equal(spaceUnsafeExt.json.external.safety.safe, false);
+      assert.match(spaceUnsafeExt.json.external.safety.reason, /corrupt or unreadable Git metadata/i);
+    }
+
+    // 9. Non-English locale and leaked GIT_DIR/GIT_WORK_TREE env vars do not break discovery or mask broken .git
+    const hostileEnv = {
+      ...env,
+      LC_ALL: 'zh_CN.UTF-8',
+      LANG: 'zh_CN.UTF-8',
+      LANGUAGE: 'zh_CN',
+      GIT_DIR: path.join(validRepo, '.git'),
+      GIT_WORK_TREE: validRepo,
+    };
+    const hostileEmpty = runCli(INSPECT_SETUP, ['--repo', emptyGitDir], { env: hostileEnv });
+    assert.equal(hostileEmpty.status, 1);
+    assert.equal(hostileEmpty.json.state, 'broken');
+    assert.ok(hostileEmpty.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), hostileEmpty.json.reasons.join('; '));
+    const hostilePlain = runCli(INSPECT_SETUP, ['--repo', plainDir], { env: hostileEnv });
+    assert.equal(hostilePlain.status, 1);
+    assert.equal(hostilePlain.json.state, 'broken');
+    assert.ok(hostilePlain.json.reasons.some(r => /Not a Git work-tree/i.test(r)), hostilePlain.json.reasons.join('; '));
+
+    // 10. ..-prefixed directory under a valid enclosing Git repo must NOT bypass findInterveningDotGitMarker
+    const dotDotBroken = path.join(outerRepo, '..broken');
+    const dotDotSub = path.join(dotDotBroken, 'src');
+    fs.mkdirSync(path.join(dotDotBroken, '.git'), { recursive: true });
+    fs.mkdirSync(dotDotSub, { recursive: true });
+    for (const target of [dotDotBroken, dotDotSub]) {
+      const res = runCli(INSPECT_SETUP, ['--repo', target], { env });
+      assert.equal(res.status, 1);
+      assert.equal(res.json.state, 'broken');
+      assert.ok(res.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r) && /parent repository/i.test(r)), res.json.reasons.join('; '));
+    }
+    const dotDotWs = path.join(dotDotBroken, 'ext-ws-nonexistent/child');
+    const dotDotWsRes = runCli(INSPECT_SETUP, ['--repo', validRepo, '--workspace', dotDotWs], { env });
+    assert.equal(dotDotWsRes.status, 1);
+    assert.equal(dotDotWsRes.json.state, 'broken');
+    assert.equal(dotDotWsRes.json.external.safety.safe, false);
+    assert.match(dotDotWsRes.json.external.safety.reason, /corrupt or unreadable Git metadata/i);
+
+    // 11. Non-existent --workspace nested beneath broken .git/ (without pre-creating workspace dir) still fails closed
+    const nonExistUnderBroken = path.join(brokenExtHolder, 'does-not-exist/deep/ws');
+    const nonExistWsRes = runCli(INSPECT_SETUP, ['--repo', validRepo, '--workspace', nonExistUnderBroken], { env });
+    assert.equal(nonExistWsRes.status, 1);
+    assert.equal(nonExistWsRes.json.state, 'broken');
+    assert.equal(nonExistWsRes.json.external.safety.safe, false);
+    assert.match(nonExistWsRes.json.external.safety.reason, /corrupt or unreadable Git metadata/i);
+
+    // 12. Symlinked target directory pointing into a subtree with a corrupt .git/ still reports corrupt metadata (POSIX)
+    if (process.platform !== 'win32') {
+      const symHolder = path.join(root, 'sym-holder');
+      fs.mkdirSync(symHolder, { recursive: true });
+      const symToBrokenSub = path.join(symHolder, 'link-to-empty-sub');
+      fs.symlinkSync(emptyGitSub, symToBrokenSub);
+      const symSubRes = runCli(INSPECT_SETUP, ['--repo', symToBrokenSub], { env });
+      assert.equal(symSubRes.status, 1);
+      assert.equal(symSubRes.json.state, 'broken');
+      assert.ok(symSubRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), symSubRes.json.reasons.join('; '));
+      assert.throws(() => detectRepoIdentity(symToBrokenSub), /Corrupt or unreadable Git metadata/i);
+    }
+
+    // 13. Valid bare repo -> Not a Git work-tree; corrupt bare repo -> Corrupt metadata; .git dir itself -> fail closed
+    const validBare = path.join(root, 'valid-bare.git');
+    fs.mkdirSync(validBare, { recursive: true });
+    git(validBare, ['init', '--bare']);
+    const bareRes = runCli(INSPECT_SETUP, ['--repo', validBare], { env });
+    assert.equal(bareRes.status, 1);
+    assert.equal(bareRes.json.state, 'broken');
+    assert.ok(bareRes.json.reasons.some(r => /Not a Git work-tree/i.test(r)), bareRes.json.reasons.join('; '));
+
+    const corruptBare = path.join(root, 'corrupt-bare.git');
+    fs.mkdirSync(path.join(corruptBare, 'objects'), { recursive: true });
+    fs.mkdirSync(path.join(corruptBare, 'refs'), { recursive: true });
+    fs.writeFileSync(path.join(corruptBare, 'HEAD'), 'garbage\n', 'utf8');
+    const corruptBareRes = runCli(INSPECT_SETUP, ['--repo', corruptBare], { env });
+    assert.equal(corruptBareRes.status, 1);
+    assert.equal(corruptBareRes.json.state, 'broken');
+    assert.ok(corruptBareRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), corruptBareRes.json.reasons.join('; '));
+
+    const dotGitAsRepo = runCli(INSPECT_SETUP, ['--repo', path.join(validRepo, '.git')], { env });
+    assert.equal(dotGitAsRepo.status, 1);
+    assert.equal(dotGitAsRepo.json.state, 'broken');
+    assert.ok(dotGitAsRepo.json.reasons.some(r => /Not a Git work-tree/i.test(r)), dotGitAsRepo.json.reasons.join('; '));
+
+    const unrelatedDotGitWs = runCli(INSPECT_SETUP, ['--repo', validRepo, '--workspace', path.join(outerRepo, '.git')], { env });
+    assert.equal(unrelatedDotGitWs.status, 1);
+    assert.equal(unrelatedDotGitWs.json.state, 'broken');
+    assert.equal(unrelatedDotGitWs.json.external.safety.safe, false);
+
+    // 14. Sparse/null/undefined-key programmatic env works without breaking Git execution
+    const sparseRes = inspectSetup({ repoDir: validRepo, external: true, env });
+    assert.equal(sparseRes.state, 'uninitialized');
+    assert.equal(sparseRes.external.repoId, 'github.com/example-org/issue20-demo');
+    const nullEnv = buildSanitizedGitEnv(null);
+    assert.ok(Object.keys(nullEnv).some(k => k.toUpperCase() === 'PATH'));
+    const undefPathEnv = buildSanitizedGitEnv({ TRUST_GATES_HOME: tgHome, PATH: undefined });
+    assert.ok(Object.keys(undefPathEnv).some(k => k.toUpperCase() === 'PATH' && undefPathEnv[k]));
+    const emptyPathEnv = buildSanitizedGitEnv({ TRUST_GATES_HOME: tgHome, PATH: '' });
+    assert.equal(emptyPathEnv.PATH, '');
+
+    // 15. Nested corrupt bare repo inside a valid enclosing Git repo & symlinked objects/refs must fail closed
+    const nestedCorruptBare = path.join(outerRepo, 'nested-corrupt-bare.git');
+    fs.mkdirSync(path.join(nestedCorruptBare, 'objects'), { recursive: true });
+    fs.mkdirSync(path.join(nestedCorruptBare, 'refs'), { recursive: true });
+    fs.writeFileSync(path.join(nestedCorruptBare, 'HEAD'), 'garbage\n', 'utf8');
+    const nestedBareRes = runCli(INSPECT_SETUP, ['--repo', nestedCorruptBare], { env });
+    assert.equal(nestedBareRes.status, 1);
+    assert.equal(nestedBareRes.json.state, 'broken');
+    assert.ok(nestedBareRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r) && /parent repository/i.test(r)), nestedBareRes.json.reasons.join('; '));
+    const nestedBareWs = runCli(INSPECT_SETUP, ['--repo', validRepo, '--workspace', path.join(nestedCorruptBare, 'ws')], { env });
+    assert.equal(nestedBareWs.status, 1);
+    assert.equal(nestedBareWs.json.state, 'broken');
+    assert.equal(nestedBareWs.json.external.safety.safe, false);
+
+    if (process.platform !== 'win32') {
+      const symBare = path.join(root, 'sym-corrupt-bare.git');
+      const realObjs = path.join(root, 'real-bare-objects');
+      const realRefs = path.join(root, 'real-bare-refs');
+      fs.mkdirSync(symBare, { recursive: true });
+      fs.mkdirSync(realObjs, { recursive: true });
+      fs.mkdirSync(realRefs, { recursive: true });
+      fs.symlinkSync(realObjs, path.join(symBare, 'objects'));
+      fs.symlinkSync(realRefs, path.join(symBare, 'refs'));
+      fs.writeFileSync(path.join(symBare, 'HEAD'), 'garbage\n', 'utf8');
+      const symBareRes = runCli(INSPECT_SETUP, ['--repo', symBare], { env });
+      assert.equal(symBareRes.status, 1);
+      assert.equal(symBareRes.json.state, 'broken');
+      assert.ok(symBareRes.json.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), symBareRes.json.reasons.join('; '));
+    }
+
+    // 16. EACCES permission failures on repo dirs, .git dir, .git/HEAD, .git/config, .git gitfile,
+    //     sandbox-blocked linked-worktree targets, and external containment propagate as state: 'blocked' (POSIX non-root)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const restoreModes = [];
+      const lock = (p, mode, restore = 0o755) => {
+        fs.chmodSync(p, mode);
+        restoreModes.push([p, restore]);
+      };
+      try {
+        const noAccessRepo = path.join(root, 'no-access-repo');
+        const noAccessChild = path.join(noAccessRepo, 'sub');
+        fs.mkdirSync(noAccessChild, { recursive: true });
+        lock(noAccessRepo, 0o000);
+        const blockedRepo = inspectSetup({ repoDir: noAccessChild, env });
+        assert.equal(blockedRepo.state, 'blocked');
+        assert.equal(blockedRepo.sandboxBlocked, true);
+
+        const noAccessExtParent = path.join(root, 'no-access-ext-parent');
+        const noAccessExtWs = path.join(noAccessExtParent, 'ws');
+        fs.mkdirSync(noAccessExtWs, { recursive: true });
+        lock(noAccessExtParent, 0o000);
+        const blockedExt = inspectSetup({ repoDir: validRepo, workspaceDir: noAccessExtWs, env });
+        assert.equal(blockedExt.state, 'blocked');
+        assert.equal(blockedExt.external.safety.sandboxBlocked, true);
+
+        // Mode 0000 .git directory itself (standalone and nested inside outerRepo)
+        const lockedDotGitRepo = initRepo(path.join(root, 'locked-dotgit'), { 'README.md': '# locked\n' });
+        lock(path.join(lockedDotGitRepo, '.git'), 0o000);
+        const blockedDotGit = inspectSetup({ repoDir: lockedDotGitRepo, env });
+        assert.equal(blockedDotGit.state, 'blocked');
+        assert.equal(blockedDotGit.sandboxBlocked, true);
+
+        const nestedLockedDotGit = path.join(outerRepo, 'nested-locked-dotgit');
+        fs.mkdirSync(path.join(nestedLockedDotGit, '.git'), { recursive: true });
+        lock(path.join(nestedLockedDotGit, '.git'), 0o000);
+        const blockedNestedDotGit = inspectSetup({ repoDir: nestedLockedDotGit, env });
+        assert.equal(blockedNestedDotGit.state, 'blocked');
+        assert.equal(blockedNestedDotGit.sandboxBlocked, true);
+
+        // Mode 0000 .git/HEAD
+        const lockedHeadRepo = initRepo(path.join(root, 'locked-head'), { 'README.md': '# head\n' });
+        lock(path.join(lockedHeadRepo, '.git/HEAD'), 0o000, 0o644);
+        const blockedHead = inspectSetup({ repoDir: lockedHeadRepo, env });
+        assert.equal(blockedHead.state, 'blocked');
+        assert.equal(blockedHead.sandboxBlocked, true);
+
+        // Mode 0000 .git/config
+        const lockedCfgRepo = initRepo(path.join(root, 'locked-config'), { 'README.md': '# cfg\n' });
+        lock(path.join(lockedCfgRepo, '.git/config'), 0o000, 0o644);
+        const blockedCfg = inspectSetup({ repoDir: lockedCfgRepo, env });
+        assert.equal(blockedCfg.state, 'blocked');
+        assert.equal(blockedCfg.sandboxBlocked, true);
+
+        // Mode 0000 .git gitfile
+        const lockedGitfile = path.join(root, 'locked-gitfile');
+        fs.mkdirSync(lockedGitfile, { recursive: true });
+        fs.writeFileSync(path.join(lockedGitfile, '.git'), `gitdir: ${path.join(validRepo, '.git')}\n`, 'utf8');
+        lock(path.join(lockedGitfile, '.git'), 0o000, 0o644);
+        const blockedGitfile = inspectSetup({ repoDir: lockedGitfile, env });
+        assert.equal(blockedGitfile.state, 'blocked');
+        assert.equal(blockedGitfile.sandboxBlocked, true);
+
+        // Readable .git gitfile pointing to a sandbox-blocked (mode 0000) worktree parent
+        const blockedMainHolder = path.join(root, 'blocked-main-holder');
+        const blockedMainGitdir = path.join(blockedMainHolder, '.git/worktrees/sb-wt');
+        fs.mkdirSync(blockedMainGitdir, { recursive: true });
+        const sbWt = path.join(root, 'sb-wt');
+        fs.mkdirSync(sbWt, { recursive: true });
+        fs.writeFileSync(path.join(sbWt, '.git'), `gitdir: ${blockedMainGitdir}\n`, 'utf8');
+        lock(blockedMainHolder, 0o000);
+        const blockedWt = inspectSetup({ repoDir: sbWt, env });
+        assert.equal(blockedWt.state, 'blocked');
+        assert.equal(blockedWt.sandboxBlocked, true);
+      } finally {
+        for (const [p, mode] of restoreModes.reverse()) {
+          try { fs.chmodSync(p, mode); } catch {}
+        }
+      }
+    }
   });
 });

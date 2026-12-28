@@ -4,7 +4,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   checkExternalPathContainment, checkFileTypeIfExists, checkInRepoReceiptPath,
-  collectBaselineConfigPaths, collectReceiptProtectedPaths, deriveLocalConfigPath, execGit,
+  collectBaselineConfigPaths, collectReceiptProtectedPaths, deriveLocalConfigPath,
   findInRepoSymlink, findSymlinkInPath, findTrackedEphemeralFiles, gitCheckIgnoreNoIndex, inspectRulesFile,
   isAccessDenied, isMainScript, isSameOrSubpath, isSymlink, loadConfigFileStrict, loadOverrideConfig,
   pathsCollideCanonical, readRegularFileUtf8, resolveExternalContext, resolveReceiptSetting,
@@ -146,7 +146,7 @@ function inspectExternalDirSafety(extDir, realRepoDir, env) {
       if (isAccessDenied(err)) throw err;
     }
     if (dirExists) fs.readdirSync(extDir);
-    const contErr = checkExternalPathContainment(extDir, 'externalDir', realRepoDir, { disallowAncestorOfRepo: true });
+    const contErr = checkExternalPathContainment(extDir, 'externalDir', realRepoDir, { disallowAncestorOfRepo: true, rethrowAccessDenied: true, env });
     if (contErr) return { safe: false, sandboxBlocked: false, reason: contErr };
     for (const v of getVolatileDirs(env)) {
       if (isSameOrSubpath(v, extDir) && !isVolatileExternalAllowed(env)) {
@@ -191,13 +191,14 @@ export function inspectSetup({
       repoDir: path.resolve(repoDir),
     };
   }
-  const validation = validateRepoAndBase(repoDir, undefined, { mode: 'uncommitted' });
+  const validation = validateRepoAndBase(repoDir, undefined, { mode: 'uncommitted', env });
   if (!validation.ok) {
     return {
       schema: 'trust-gates/setup-inspect/v2',
       activeMode: external || rawExtDir !== undefined ? 'external' : 'in-repo',
-      state: 'broken',
+      state: validation.sandboxBlocked ? 'blocked' : 'broken',
       intact: false,
+      sandboxBlocked: Boolean(validation.sandboxBlocked),
       reasons: [validation.error],
       repoDir: validation.resolvedDir,
     };
@@ -206,13 +207,15 @@ export function inspectSetup({
   const { resolvedDir, realRepoDir, repoPrefix } = validation;
   let identity;
   try {
-    identity = detectRepoIdentity(realRepoDir, execGit, { preferredRemote: remote });
+    identity = detectRepoIdentity(realRepoDir, null, { preferredRemote: remote, env });
   } catch (err) {
+    const blocked = Boolean(err?.sandboxBlocked) || isAccessDenied(err);
     return {
       schema: 'trust-gates/setup-inspect/v2',
       activeMode: external || rawExtDir !== undefined ? 'external' : 'in-repo',
-      state: 'broken',
+      state: blocked ? 'blocked' : 'broken',
       intact: false,
+      sandboxBlocked: blocked,
       reasons: [err instanceof Error ? err.message : String(err)],
       repoDir: resolvedDir,
     };
@@ -529,7 +532,7 @@ export function inspectSetup({
       rules = inspectRulesFile({
         realRepoDir, repoPrefix, mode: 'uncommitted', cfg, extCtx,
         protectedAbsPaths: [...baselineAbsPaths, ...(receiptAbs ? [receiptAbs] : [])],
-        rethrowAccessDenied: true,
+        rethrowAccessDenied: true, env,
       });
     } catch (err) {
       if (isAccessDenied(err)) return blockedResult(err);
