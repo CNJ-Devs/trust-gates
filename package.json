@@ -1,0 +1,22 @@
+{
+  "name": "@cnj-devs/trust-gates",
+  "version": "2.0.0",
+  "description": "Deterministic outcome verification gates, monotonic ratchets, and setup inspection for AI coding workflows.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "trust-gates-run": "skills/trust-gates/scripts/run-gates.mjs",
+    "trust-gates-check": "skills/trust-gates/scripts/gate-check.mjs",
+    "trust-gates-inspect": "skills/trust-gates/scripts/inspect-setup.mjs"
+  },
+  "files": [
+    "skills/trust-gates/"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CNJ-Devs/trust-gates.git"
+  }
+}

@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Trust Gates Project Configuration",
+  "description": "Tracked project configuration for a Trust Gates repository (.trust-gates/config.json).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "ref", "gates"],
+  "$defs": {
+    "repoRelPath": {
+      "type": "string",
+      "pattern": "^[^/\\\\\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029](?:[^\\\\\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029]*[^/\\\\\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])?$",
+      "not": {
+        "anyOf": [
+          { "pattern": "(?:^|/)\\.\\.?(?:/|$)" },
+          { "pattern": "(?:^|/)\\.[Gg][Ii][Tt]\\.*(?:/|$)" },
+          { "pattern": "^[A-Za-z]:" },
+          { "pattern": "//" }
+        ]
+      }
+    },
+    "receiptPathValue": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029](?:[^\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029]*[^\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])?$",
+          "not": {
+            "anyOf": [
+              { "pattern": "^~(?:[\\\\/]+)?$" },
+              { "pattern": "[\\\\/]$" },
+              { "pattern": "(?:^|[\\\\/])\\.{1,2}$" }
+            ]
+          }
+        }
+      ]
+    },
+    "gateEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "command"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+        },
+        "command": {
+          "type": "string",
+          "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+        },
+        "budgetMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "allowSkipped": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "pattern": "^[^\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029]+$"
+    },
+    "version": {
+      "type": "integer",
+      "const": 2
+    },
+    "ref": {
+      "type": "string",
+      "description": "Immutable Trust Gates baseline revision used to initialize or upgrade this repository (full 40/64-char commit SHA or strict SemVer 2.0.0 release tag; never a branch or moving rev).",
+      "anyOf": [
+        { "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$" },
+        {
+          "pattern": "^(?:refs/tags/)?v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+          "not": { "pattern": "\\.lock$" }
+        }
+      ]
+    },
+    "receiptPath": {
+      "description": "Default receipt output path (gitignored in-repo path, external path, or null for stdout-only).",
+      "$ref": "#/$defs/receiptPathValue"
+    },
+    "rulesFile": {
+      "type": "string",
+      "description": "Tracked entrypoint for repository-specific Trust Gates authoring rules (when omitted, .trust-gates/rules.md is auto-discovered if present).",
+      "$ref": "#/$defs/repoRelPath",
+      "pattern": "[^/]\\.(?:[Mm][Dd]|[Mm][Aa][Rr][Kk][Dd][Oo][Ww][Nn])$"
+    },
+    "gates": {
+      "type": "array",
+      "description": "Ordered deterministic baseline verification gates (explicit [] allowed for Day-0 empty repositories; gate id uniqueness is enforced at runtime).",
+      "items": {
+        "$ref": "#/$defs/gateEntry"
+      }
+    }
+  }
+}

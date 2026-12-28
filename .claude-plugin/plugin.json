@@ -1,7 +1,7 @@
 {
   "name": "trust-gates",
-  "version": "0.1.0",
-  "description": "Self-balancing deterministic engineering gates for AI coding: L0/L1 verification, monotonic ratchets, fault-injection hardening, latency-budget ablation pruning, and tree-bound receipts.",
+  "version": "2.0.0",
+  "description": "Self-balancing deterministic verification gates for AI coding: unified .trust-gates/ and external state-root lifecycle, zero-copy runner scripts, project-local rules.md/rulesFile, monotonic ratchets, fault-injection hardening, ablation pruning, and tree-bound receipts.",
   "author": {
     "name": "CNJ-Devs"
   },

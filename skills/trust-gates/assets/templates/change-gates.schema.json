@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Trust Gates Per-Change Acceptance Gates",
+  "description": "Temporary hash-locked per-change deterministic acceptance gates passed via --change-gates.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "gates"],
+  "$defs": {
+    "gateEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "command"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+        },
+        "command": {
+          "type": "string",
+          "pattern": "^[^\\u0000]*[^\\s\\u0000][^\\u0000]*$"
+        },
+        "budgetMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "allowSkipped": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "pattern": "^[^\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029]+$"
+    },
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "gates": {
+      "type": "array",
+      "description": "Non-empty list of per-change deterministic acceptance gates (gate id uniqueness is enforced at runtime).",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/gateEntry"
+      }
+    }
+  }
+}

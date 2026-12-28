@@ -22,58 +22,197 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Run unit tests
         run: node --test tests/trust-gates.test.mjs
-      - name: Check JS syntax, JSON, and markdown hygiene
+      - name: Validate JSON schemas with AJV-2020
         run: |
-          node -e '
-            const fs = require("node:fs"), path = require("node:path"), { execFileSync } = require("node:child_process");
-            for (const f of ["skills/trust-gates/assets/node/gate-check.mjs", "skills/trust-gates/assets/node/run-gates.mjs", "tests/trust-gates.test.mjs"]) {
-              execFileSync(process.execPath, ["--check", f], { stdio: "inherit" });
+          tmp_ajv="$(mktemp -d)"
+          trap 'rm -rf "$tmp_ajv"' EXIT
+          npm --prefix "$tmp_ajv" install --no-save --no-audit --no-fund ajv@8.17.1 >/dev/null
+          TMP_AJV="$tmp_ajv" node --input-type=module - <<'JS'
+          import assert from "node:assert/strict";
+          import fs from "node:fs";
+          import path from "node:path";
+          import { createRequire } from "node:module";
+
+          const require = createRequire(path.join(process.env.TMP_AJV, "index.js"));
+          const Ajv2020 = require("ajv/dist/2020");
+          const ajv = new Ajv2020({ allErrors: true, strict: true });
+
+          const tplDir = "skills/trust-gates/assets/templates";
+          const load = name => JSON.parse(fs.readFileSync(path.join(tplDir, name), "utf8"));
+          const vMain = ajv.compile(load("trust-gates.schema.json"));
+          const vLocal = ajv.compile(load("trust-gates.local.schema.json"));
+          const vExt = ajv.compile(load("trust-gates.external.schema.json"));
+          const vChange = ajv.compile(load("change-gates.schema.json"));
+
+          const sha = "a".repeat(40);
+          assert.equal(vMain({ version: 2, ref: sha, receiptPath: null, rulesFile: ".trust-gates/rules.md", gates: [{ id: "L0:test", command: "npm test", budgetMs: 5000 }] }), true);
+          assert.equal(vMain({ version: 2, ref: "v2.0.0", gates: [] }), true);
+          assert.equal(vMain({ version: 2, ref: "2.0.0", gates: [] }), true);
+          assert.equal(vMain({ version: 2, ref: "refs/tags/v2.0.0", gates: [] }), true);
+          assert.equal(vMain({ version: 2, ref: "v2.0.0-rc.1+build.7", gates: [] }), true);
+          assert.equal(vMain({ version: 2, ref: "v2.0.0-0.3.7", gates: [] }), true);
+          assert.equal(vMain({ version: 2, ref: sha }), false);
+          assert.equal(vMain({ version: 2, ref: "main", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "refs/heads/main", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "refs/pull/42/head", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "feat/issue-19-ofidd-aligned-v2", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "REBASE_HEAD", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "v2.0", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "v02.1.0", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "v2.0.0-alpha_1", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "v2.0.0-01", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "v2.0.0.lock", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "v2.0.0-rc.lock", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "bad?tag", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "origin/main", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: "HEAD~1", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: sha, gates: [{ id: "L0:nul", command: "echo \u0000" }] }), false);
+          assert.equal(vMain({ version: 2, ref: sha, receiptPath: " report.json ", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: sha, receiptPath: "report\n.json", gates: [] }), false);
+          assert.equal(vMain({ version: 2, ref: sha, rulesFile: "../escape.md", gates: [] }), false);
+          assert.equal(vLocal({ version: 2, receiptPath: ".trust-gates/runtime/receipt.json" }), true);
+          assert.equal(vLocal({ version: 2, receiptPath: " report.json " }), false);
+          assert.equal(vLocal({ version: 2, gates: [] }), false);
+          assert.equal(vExt({ version: 2, ref: sha, repoId: "github.com/cnj-devs/trust-gates", gates: [] }), true);
+          assert.equal(vExt({ version: 2, ref: sha, repoId: "git.company:2222/team/repo", gates: [] }), true);
+          assert.equal(vExt({ version: 2, ref: sha, repoId: "git.company:2222/team", gates: [] }), false);
+          assert.equal(vExt({ version: 2, ref: sha, repoId: "github.com/onlyone", gates: [] }), false);
+          assert.equal(vExt({ version: 2, ref: sha, repoId: "local:2222/org/repo", gates: [] }), false);
+          assert.equal(vExt({ version: 2, ref: sha, repoId: "local/org/repo", gates: [] }), false);
+          assert.equal(vExt({ version: 2, ref: "refs/heads/main", repoId: "github.com/cnj-devs/trust-gates", gates: [] }), false);
+          assert.equal(vExt({ version: 2, ref: sha, gates: [] }), false);
+          assert.equal(vChange({ version: 1, gates: [{ id: "CHG:1", command: "node -e 1" }] }), true);
+          assert.equal(vChange({ version: 1, gates: [{ id: "CHG:1", command: "echo \u0000" }] }), false);
+          assert.equal(vChange({ version: 1, gates: [] }), false);
+          console.log("AJV-2020 schema validation OK (4 schemas).");
+          JS
+      - name: Check JS syntax, JSON, template hygiene, and 5-layer Markdown DAG
+        run: |
+          tmp_md="$(mktemp -d)"
+          trap 'rm -rf "$tmp_md"' EXIT
+          npm --prefix "$tmp_md" install --no-save --no-audit --no-fund \
+            github-slugger@2.0.0 mdast-util-from-markdown@2.0.2 mdast-util-gfm@3.1.0 \
+            mdast-util-to-string@4.0.0 micromark-extension-gfm@3.0.0 >/dev/null
+          TMP_MD="$tmp_md" node --input-type=module - <<'JS'
+          import fs from "node:fs";
+          import path from "node:path";
+          import { execFileSync } from "node:child_process";
+          import { pathToFileURL } from "node:url";
+
+          const loadPkg = (spec) => import(pathToFileURL(path.join(process.env.TMP_MD, "node_modules", spec)).href);
+          const [{ default: GithubSlugger }, { fromMarkdown }, { gfmFromMarkdown }, { toString: mdastToString }, { gfm }] =
+            await Promise.all([
+              loadPkg("github-slugger/index.js"),
+              loadPkg("mdast-util-from-markdown/index.js"),
+              loadPkg("mdast-util-gfm/index.js"),
+              loadPkg("mdast-util-to-string/index.js"),
+              loadPkg("micromark-extension-gfm/index.js"),
+            ]);
+
+          const jsFiles = ["tests/trust-gates.test.mjs", ".ofidd/scripts/rollback-check.mjs"];
+          for (const e of fs.readdirSync("skills/trust-gates/scripts", { withFileTypes: true })) {
+            if (e.isFile() && e.name.endsWith(".mjs")) jsFiles.push(path.join("skills/trust-gates/scripts", e.name));
+          }
+          for (const f of jsFiles) execFileSync(process.execPath, ["--check", f], { stdio: "inherit" });
+
+          const jsonFiles = ["package.json", ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json"];
+          for (const e of fs.readdirSync("skills/trust-gates/assets/templates", { withFileTypes: true })) {
+            if (e.isFile() && e.name.endsWith(".json")) jsonFiles.push(path.join("skills/trust-gates/assets/templates", e.name));
+          }
+          for (const f of jsonFiles) JSON.parse(fs.readFileSync(f, "utf8"));
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) throw new Error("package.json must have zero runtime dependencies");
+          for (const binPath of Object.values(pkg.bin || {})) {
+            if (!fs.existsSync(binPath)) throw new Error(`missing package.json bin target: ${binPath}`);
+          }
+
+          const giPath = "skills/trust-gates/assets/templates/trust-gates.gitignore";
+          const giRaw = fs.readFileSync(giPath, "utf8");
+          if (!giRaw.endsWith("\n") || giRaw.includes("\r")) throw new Error(`${giPath} must use LF with trailing newline`);
+          const giRules = giRaw.slice(0, -1).split("\n").filter(l => l.trim() && !l.startsWith("#"));
+          if (JSON.stringify(giRules) !== JSON.stringify(["*.local.*", "runtime/"])) throw new Error(`unexpected ${giPath} rules: ${JSON.stringify(giRules)}`);
+
+          const md = ["README.md", "AGENTS.md"];
+          (function walk(d) {
+            for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+              const p = path.join(d, e.name);
+              e.isDirectory() ? walk(p) : p.endsWith(".md") && md.push(p);
             }
-            for (const f of ["skills/trust-gates/assets/node/trust-gates.example.json", ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json"]) {
-              JSON.parse(fs.readFileSync(f, "utf8"));
-            }
-            const md = ["README.md"];
-            (function walk(d) {
-              for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-                const p = path.join(d, e.name);
-                e.isDirectory() ? walk(p) : p.endsWith(".md") && md.push(p);
-              }
-            })("skills/trust-gates");
-            const slugify = (s) => s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").toLowerCase().trim().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
-            const cache = new Map(), errors = [];
-            const scan = (abs) => {
-              if (cache.has(abs)) return cache.get(abs);
-              const anchors = new Set(), seen = new Map(), links = [];
-              let fence = null;
-              for (const [i, line] of fs.readFileSync(abs, "utf8").split(/\r?\n/).entries()) {
-                const fm = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-                if (fm) {
-                  if (!fence) fence = { ch: fm[1][0], len: fm[1].length };
-                  else if (fm[1][0] === fence.ch && fm[1].length >= fence.len && !fm[2].trim()) fence = null;
-                  continue;
-                }
-                if (fence) continue;
-                const hm = line.match(/^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
-                if (hm) { const base = slugify(hm[1]), n = seen.get(base) || 0; seen.set(base, n + 1); anchors.add(n ? `${base}-${n}` : base); }
-                for (const m of line.replace(/`+[^`]*`+/g, "").matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
-                  links.push([i + 1, m[1].trim().split(/\s+/)[0].replace(/^<|>$/g, "")]);
-                }
-              }
-              if (fence) errors.push(`${path.relative(process.cwd(), abs)}: unclosed code fence`);
-              const info = { anchors, links }; cache.set(abs, info); return info;
+          })("skills/trust-gates");
+          const cache = new Map(), errors = [];
+          const scan = (abs) => {
+            if (cache.has(abs)) return cache.get(abs);
+            const rawText = fs.readFileSync(abs, "utf8");
+            const tree = fromMarkdown(rawText, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+            const slugger = new GithubSlugger();
+            const anchors = new Set();
+            const defs = new Map();
+            const links = [];
+            const visitDefs = (n) => {
+              if (n.type === "definition" && typeof n.identifier === "string" && n.url && !defs.has(n.identifier)) defs.set(n.identifier, n.url);
+              if (Array.isArray(n.children)) for (const c of n.children) visitDefs(c);
             };
-            for (const f of md) {
-              const abs = path.resolve(f);
-              for (const [line, raw] of scan(abs).links) {
-                if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(raw)) continue;
-                const [filePart, hashPart] = raw.split("#");
-                const target = filePart ? path.resolve(path.dirname(abs), decodeURIComponent(filePart.split("?")[0])) : abs;
-                if (!fs.existsSync(target)) { errors.push(`${f}:${line}: missing target ${raw}`); continue; }
-                if (hashPart && fs.statSync(target).isFile() && target.endsWith(".md") && !scan(target).anchors.has(decodeURIComponent(hashPart).toLowerCase())) {
-                  errors.push(`${f}:${line}: missing anchor #${hashPart} in ${path.relative(process.cwd(), target)}`);
+            visitDefs(tree);
+            const pushUrl = (line, raw) => {
+              const s = String(raw ?? "").trim();
+              if (!s || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(s)) return;
+              links.push([line, s]);
+            };
+            const visit = (n) => {
+              const line = n.position?.start?.line || 1;
+              if (n.type === "heading") anchors.add(slugger.slug(mdastToString(n, { includeImageAlt: false })));
+              else if ((n.type === "link" || n.type === "image") && n.url) pushUrl(line, n.url);
+              else if ((n.type === "linkReference" || n.type === "imageReference") && typeof n.identifier === "string") {
+                if (defs.has(n.identifier)) pushUrl(line, defs.get(n.identifier));
+              }
+              if (Array.isArray(n.children)) for (const c of n.children) visit(c);
+            };
+            visit(tree);
+            const info = { anchors, links }; cache.set(abs, info); return info;
+          };
+          const skillRoot = path.resolve("skills/trust-gates");
+          const layerOf = (abs) => {
+            const rel = path.relative(skillRoot, abs).replace(/\\/g, "/");
+            if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) return "outside";
+            if (rel === "SKILL.md") return "skill";
+            return rel.split("/")[0];
+          };
+          const allowedTargets = {
+            skill: new Set(["playbooks", "harness", "references", "assets", "scripts"]),
+            playbooks: new Set(["playbooks", "harness", "references", "assets", "scripts"]),
+            harness: new Set(["harness", "references", "assets"]),
+            references: new Set(["references", "assets"]),
+            assets: new Set([]),
+          };
+          for (const f of md) {
+            const abs = path.resolve(f);
+            const srcLayer = layerOf(abs);
+            for (const [line, raw] of scan(abs).links) {
+              const hashIdx = raw.indexOf("#");
+              const filePart = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+              const hashPart = hashIdx >= 0 ? raw.slice(hashIdx + 1) : "";
+              const target = filePart ? path.resolve(path.dirname(abs), decodeURIComponent(filePart.split("?")[0])) : abs;
+              if (!fs.existsSync(target)) { errors.push(`${f}:${line}: missing target ${raw}`); continue; }
+              if (hashPart && fs.statSync(target).isFile() && target.endsWith(".md") && !scan(target).anchors.has(decodeURIComponent(hashPart).toLowerCase())) {
+                errors.push(`${f}:${line}: missing anchor #${hashPart} in ${path.relative(process.cwd(), target)}`);
+              }
+              if (srcLayer !== "outside" && allowedTargets[srcLayer]) {
+                const dstLayer = layerOf(target);
+                if (!allowedTargets[srcLayer].has(dstLayer)) {
+                  errors.push(`${f}:${line}: DAG violation (${srcLayer} -> ${dstLayer}) via ${raw}`);
                 }
               }
             }
-            if (errors.length) { console.error(errors.join("\n")); process.exit(1); }
-            console.log(`Hygiene OK: 3 JS, 3 JSON, ${md.length} Markdown files.`);
-          '
+          }
+          for (const dir of ["skills/trust-gates/references", "skills/trust-gates/harness"]) {
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (!e.isFile() || !e.name.endsWith(".md")) continue;
+              const lines = fs.readFileSync(path.join(dir, e.name), "utf8").split(/\r?\n/);
+              if (!lines[0]?.startsWith("Owns: ") || !lines[1]?.startsWith("Excludes: ") || !lines[2]?.startsWith("Recheck when: ")) {
+                errors.push(`${path.join(dir, e.name)}: missing 3-line Owns/Excludes/Recheck header`);
+              }
+            }
+          }
+          if (errors.length) { console.error(errors.join("\n")); process.exit(1); }
+          console.log(`Hygiene OK: ${jsFiles.length} JS, ${jsonFiles.length} JSON, ${md.length} Markdown files.`);
+          JS

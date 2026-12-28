@@ -5,11 +5,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isImmutableRef, normalizeRepoId } from '../skills/trust-gates/scripts/setup-utils.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
-const RUN_GATES = path.join(REPO_ROOT, 'skills/trust-gates/assets/node/run-gates.mjs');
-const GATE_CHECK = path.join(REPO_ROOT, 'skills/trust-gates/assets/node/gate-check.mjs');
+const RUN_GATES = path.join(REPO_ROOT, 'skills/trust-gates/scripts/run-gates.mjs');
+const GATE_CHECK = path.join(REPO_ROOT, 'skills/trust-gates/scripts/gate-check.mjs');
+const INSPECT_SETUP = path.join(REPO_ROOT, 'skills/trust-gates/scripts/inspect-setup.mjs');
 
 const tempDirs = [];
 
@@ -79,9 +81,10 @@ function snapshotDir(dir) {
 }
 
 function runCli(script, args, { env = {} } = {}) {
+  const mergedEnv = { TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1', ...process.env, ...env };
   const proc = spawnSync(process.execPath, [script, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: mergedEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let json = null;
@@ -421,13 +424,13 @@ describe('External-config monotonic ratchet and --base-config', () => {
     if (mk.status === 0) {
       writeJson(path.join(ws, 'trust-gates.json'), baseExternalConfig());
       const normalFifo = spawnSync(process.execPath, [RUN_GATES, '--repo', repo, '--workspace', ws, '--receipt', fifo, '--quiet'], {
-        encoding: 'utf8', timeout: 5000,
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' },
       });
       assert.equal(normalFifo.signal, null, 'FIFO receipt must not hang on normal path');
       assert.equal(normalFifo.status, 1);
 
       const errFifo = spawnSync(process.execPath, [RUN_GATES, '--repo', repo, '--workspace', path.join(repo, 'bad'), '--receipt', fifo, '--quiet'], {
-        encoding: 'utf8', timeout: 5000,
+        encoding: 'utf8', timeout: 5000, env: { ...process.env, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' },
       });
       assert.equal(errFifo.signal, null, 'FIFO receipt must not hang on pre.error path');
       assert.equal(errFifo.status, 1);
@@ -1184,7 +1187,7 @@ describe('Per-change acceptance gates (--change-gates, --expected-change-hash)',
     const wtReceiptPath = path.join(wtGitDir, 'receipt.json');
     const wtReceiptRes = runCli(RUN_GATES, ['--repo', wtDir, '--config', path.join(repo, 'trust-gates.json'), '--receipt', wtReceiptPath, '--allow-empty-gates', '--quiet']);
     assert.equal(wtReceiptRes.status, 1);
-    assert.match(wtReceiptRes.json.error, /Git metadata/);
+    assert.match(wtReceiptRes.json.config_error ?? wtReceiptRes.json.error, /Git metadata/);
     assert.equal(fs.existsSync(wtReceiptPath), false);
 
     // Invalid schemas rejected
@@ -1233,7 +1236,7 @@ describe('Per-change acceptance gates (--change-gates, --expected-change-hash)',
     ]));
     const noBaseRes = runCli(RUN_GATES, ['--repo', noBase, '--change-gates', '.trust-gates/change-gates.json', '--quiet']);
     assert.equal(noBaseRes.status, 1);
-    assert.match(noBaseRes.json.config_error, /No trust-gates\.json found/i);
+    assert.match(noBaseRes.json.config_error, /No (?:\.trust-gates\/config\.json|trust-gates\.json) found/i);
     assert.equal(noBaseRes.json.change_gates[0].status, 'skipped');
 
     // Unapproved baseline gate_weakening exits 2 even when --change-gates is missing/invalid
@@ -1309,5 +1312,1592 @@ describe('Per-change acceptance gates (--change-gates, --expected-change-hash)',
     assert.equal(slowRes.json.change_gates[0].within_budget, false);
     assert.deepEqual(slowRes.json.over_budget_gates, []);
     assert.equal(slowRes.json.prune_recommended, false);
+  });
+});
+
+describe('OFIDD-aligned .trust-gates/ v2 state root, inspect-setup, and legacy migration', () => {
+  const V2_REF = 'a'.repeat(40);
+  const V2_REF_NEXT = 'b'.repeat(40);
+  const V2_GI = '# Managed by Trust Gates\n*.local.*\nruntime/\n';
+
+  it('supports .trust-gates/config.json v2 lifecycle, .gitignore ratchet, and dual-config conflict rejection', () => {
+    const root = makeTempDir('tg-v2-inrepo-');
+    const repo = initRepo(path.join(root, 'repo'));
+
+    // 1. Uninitialized repo
+    const initInspect = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF]);
+    assert.equal(initInspect.status, 0, initInspect.stderr);
+    assert.equal(initInspect.json.state, 'uninitialized');
+    assert.equal(initInspect.json.activeMode, 'in-repo');
+
+    // 2. Bootstrap v2 .trust-gates/config.json + .trust-gates/.gitignore (zero copied scripts!)
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2,
+      ref: V2_REF,
+      receiptPath: '.trust-gates/runtime/receipt.json',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    fs.writeFileSync(path.join(repo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+    git(repo, ['add', '.trust-gates/config.json', '.trust-gates/.gitignore']);
+    git(repo, ['commit', '-m', 'chore: bootstrap trust-gates v2']);
+
+    const upToDate = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF]);
+    assert.equal(upToDate.status, 0, upToDate.stderr);
+    assert.equal(upToDate.json.state, 'up-to-date');
+    assert.equal(upToDate.json.intact, true);
+
+    const outdated = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF_NEXT]);
+    assert.equal(outdated.status, 0, outdated.stderr);
+    assert.equal(outdated.json.state, 'outdated');
+    assert.equal(outdated.json.recordedRef, V2_REF);
+
+    const runOk = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(runOk.status, 0, runOk.stderr);
+    assert.equal(runOk.json.overall_status, 'passed');
+    assert.equal(fs.existsSync(path.join(repo, '.trust-gates/runtime/receipt.json')), true);
+    assert.equal(git(repo, ['status', '--short']).trim(), '', 'runtime receipt must be gitignored');
+
+    // 3. Weakening .trust-gates/.gitignore triggers gate_weakening (exit 2) and inspect-setup broken
+    fs.writeFileSync(path.join(repo, '.trust-gates/.gitignore'), '*.local.*\n', 'utf8');
+    const brokenGi = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF]);
+    assert.equal(brokenGi.status, 1);
+    assert.equal(brokenGi.json.state, 'broken');
+    const weakGi = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(weakGi.status, 2);
+    assert.equal(weakGi.json.gate_weakening.detected, true);
+    fs.writeFileSync(path.join(repo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+
+    // 4. Dual config conflict fails closed (both .trust-gates/config.json and legacy trust-gates.json)
+    writeJson(path.join(repo, 'trust-gates.json'), { version: 1, receiptPath: null, gates: [] });
+    const dualInspect = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF]);
+    assert.equal(dualInspect.status, 1);
+    assert.equal(dualInspect.json.state, 'broken');
+    const dualCheck = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(dualCheck.status, 1);
+    assert.match(dualCheck.json.error, /dual_config_conflict/);
+    fs.rmSync(path.join(repo, 'trust-gates.json'));
+
+    // 5. Moving ref ("main") fails closed in v2 config (and triggers gate_weakening exit 2 against committed baseline)
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2, ref: 'main', receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const movingRef = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(movingRef.status, 2);
+    assert.equal(movingRef.json.gate_weakening.detected, true);
+    assert.match(movingRef.json.config_error, /immutable revision/i);
+  });
+
+  it('classifies legacy layout and enforces cross-path monotonic ratchet during trust-gates.json -> .trust-gates/config.json migration', () => {
+    const root = makeTempDir('tg-v2-migrate-');
+    const repo = initRepo(path.join(root, 'legacy-repo'), {
+      'trust-gates.json': JSON.stringify({
+        version: 1,
+        receiptPath: null,
+        gates: [
+          { id: 'L0:lint', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+          { id: 'L1:smoke', command: 'node -e "process.exit(0)"', budgetMs: 30000 },
+        ],
+      }, null, 2),
+    });
+
+    const legInspect = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF]);
+    assert.equal(legInspect.status, 0);
+    assert.equal(legInspect.json.state, 'legacy');
+    assert.ok(legInspect.json.legacyArtifacts.includes('trust-gates.json'));
+
+    // Migrate to .trust-gates/config.json while secretly dropping L1:smoke -> MUST exit 2!
+    fs.rmSync(path.join(repo, 'trust-gates.json'));
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null,
+      gates: [{ id: 'L0:lint', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    fs.writeFileSync(path.join(repo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+    const sneakyMigrate = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(sneakyMigrate.status, 2);
+    assert.equal(sneakyMigrate.json.gate_weakening.detected, true);
+    assert.ok(sneakyMigrate.json.gate_weakening.violations.some(v => /removed gate "L1:smoke"/.test(v)));
+
+    // Clean migration preserving all gates -> gate_change only (passes with --human-approved)
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null,
+      gates: [
+        { id: 'L0:lint', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+        { id: 'L1:smoke', command: 'node -e "process.exit(0)"', budgetMs: 30000 },
+      ],
+    });
+    const cleanUnapproved = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(cleanUnapproved.status, 1);
+    assert.equal(cleanUnapproved.json.gate_weakening.detected, false);
+    assert.equal(cleanUnapproved.json.gate_change.detected, true);
+
+    const cleanApproved = runCli(RUN_GATES, ['--repo', repo, '--human-approved', '--quiet']);
+    assert.equal(cleanApproved.status, 0, cleanApproved.stderr);
+    assert.equal(cleanApproved.json.overall_status, 'passed');
+    assert.equal(cleanApproved.json.gate_weakening.detected, false);
+  });
+
+  it('supports symmetrical external v2 workspace (--external, TRUST_GATES_HOME, repoId, baseline.json, dormancy, and legacy baseline continuity)', () => {
+    const root = makeTempDir('tg-v2-ext-');
+    const repo = initRepo(path.join(root, 'target-repo'));
+    git(repo, ['remote', 'add', 'origin', 'https://github.com/example-org/demo-service.git']);
+    const extHome = path.join(root, 'tg-home');
+    const env = { TRUST_GATES_HOME: extHome, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' };
+
+    // Discover external paths via inspect-setup --external
+    const uninitExt = runCli(INSPECT_SETUP, ['--repo', repo, '--external', '--target-ref', V2_REF], { env });
+    assert.equal(uninitExt.status, 0, uninitExt.stderr);
+    assert.equal(uninitExt.json.state, 'uninitialized');
+    assert.equal(uninitExt.json.external.repoId, 'github.com/example-org/demo-service');
+    const extDir = uninitExt.json.external.externalDir;
+
+    // Write valid external v2 config.json
+    writeJson(path.join(extDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/demo-service',
+      receiptPath: 'runtime/receipt.json',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const upExt = runCli(INSPECT_SETUP, ['--repo', repo, '--external', '--target-ref', V2_REF], { env });
+    assert.equal(upExt.status, 0, upExt.stderr);
+    assert.equal(upExt.json.state, 'up-to-date');
+    assert.equal(upExt.json.intact, true);
+
+    const runExt = runCli(RUN_GATES, ['--repo', repo, '--external', '--quiet'], { env });
+    assert.equal(runExt.status, 0, runExt.stderr);
+    assert.equal(runExt.json.overall_status, 'passed');
+    assert.equal(fs.existsSync(path.join(extDir, 'baseline.json')), true, 'v2 external seeds baseline.json');
+    assert.equal(git(repo, ['status', '--short']).trim(), '', 'target repo keeps 0 files');
+
+    // repoId mismatch fails closed (and triggers gate_weakening exit 2 against locked baseline.json)
+    writeJson(path.join(extDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/other-org/wrong-repo',
+      receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const wrongRepoId = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env });
+    assert.equal(wrongRepoId.status, 2);
+    assert.equal(wrongRepoId.json.gate_weakening.detected, true);
+    assert.match(wrongRepoId.json.config_error, /repoId_mismatch/);
+
+    // Restore valid external config and verify dormancy when in-repo setup is added
+    writeJson(path.join(extDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/demo-service',
+      receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null, gates: [],
+    });
+    fs.writeFileSync(path.join(repo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+    const dormant = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF], { env });
+    assert.equal(dormant.status, 0, dormant.stderr);
+    assert.equal(dormant.json.activeMode, 'in-repo');
+    assert.equal(dormant.json.externalBindingDormant, true);
+
+    // Renaming external trust-gates.json -> config.json cannot bypass locked trust-gates.baseline.json
+    const migWs = path.join(root, 'mig-ext-ws');
+    const migRepo = initRepo(path.join(root, 'mig-ext-repo'));
+    git(migRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/mig-ext.git']);
+    writeJson(path.join(migWs, 'trust-gates.json'), {
+      version: 1, receiptPath: null,
+      gates: [
+        { id: 'L0:a', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+        { id: 'L1:b', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+      ],
+    });
+    assert.equal(runCli(RUN_GATES, ['--repo', migRepo, '--workspace', migWs, '--quiet']).status, 0);
+    assert.equal(fs.existsSync(path.join(migWs, 'trust-gates.baseline.json')), true);
+    fs.rmSync(path.join(migWs, 'trust-gates.json'));
+    writeJson(path.join(migWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/mig-ext', receiptPath: null,
+      gates: [{ id: 'L0:a', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const bypassAttempt = runCli(GATE_CHECK, ['--repo', migRepo, '--workspace', migWs]);
+    assert.equal(bypassAttempt.status, 2);
+    assert.equal(bypassAttempt.json.gate_weakening.detected, true);
+  });
+
+  it('validates root rules.md / rulesFile, untracked/ignored/symlink/escape rules, and receipt/change-gates collisions in both modes', () => {
+    const root = makeTempDir('tg-v2-rules-');
+    const repo = initRepo(path.join(root, 'rules-repo'), {
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: '.trust-gates/runtime/receipt.json',
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/rules.md': '# Rules\n\n- Use built CLI.\n',
+      'docs/custom-rules.md': '# Custom Rules\n\n- Explicit rulesFile target.\n',
+    });
+
+    // 1. Tracked rules.md passes cleanly (root-only validation, no rules_linked_files key)
+    const okRun = runCli(RUN_GATES, ['--repo', repo, '--quiet']);
+    assert.equal(okRun.status, 0, okRun.stderr);
+    assert.equal(okRun.json.rules_file, '.trust-gates/rules.md');
+    assert.equal('rules_linked_files' in okRun.json, false);
+
+    // 2. Explicit rulesFile disables default auto-discovery; missing explicit rulesFile fails closed
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: '.trust-gates/runtime/receipt.json',
+      rulesFile: 'docs/missing-rules.md',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const missingRules = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(missingRules.status, 1);
+    assert.match(missingRules.json.rules_error, /does not exist/);
+
+    // 3. Escaping rulesFile outside repo fails closed (corrupting committed config also triggers gate_weakening exit 2)
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: '.trust-gates/runtime/receipt.json',
+      rulesFile: '../outside.md',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const escapeRules = runCli(GATE_CHECK, ['--repo', repo]);
+    assert.equal(escapeRules.status, 2);
+    assert.match(escapeRules.json.config_error ?? escapeRules.json.rules_error, /rulesFile/i);
+
+    // Valid explicit rulesFile succeeds
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: '.trust-gates/runtime/receipt.json',
+      rulesFile: 'docs/custom-rules.md',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const explicitRun = runCli(RUN_GATES, ['--repo', repo, '--human-approved', '--quiet']);
+    assert.equal(explicitRun.status, 0, explicitRun.stderr);
+    assert.equal(explicitRun.json.rules_file, 'docs/custom-rules.md');
+
+    // 4. Untracked / gitignored rules.md fails closed
+    const igRepo = initRepo(path.join(root, 'ignored-rules-repo'), {
+      '.gitignore': '.trust-gates/\n',
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+    });
+    fs.writeFileSync(path.join(igRepo, '.trust-gates/rules.md'), '# Untracked\n', 'utf8');
+    const igCheck = runCli(GATE_CHECK, ['--repo', igRepo]);
+    assert.equal(igCheck.status, 1);
+    assert.match(igCheck.json.rules_error, /untracked|gitignore/i);
+
+    // 5. External mode: rulesFile collision with receiptPath MUST fail closed and NEVER truncate rulesFile!
+    const extTarget = initRepo(path.join(root, 'ext-target'), {
+      '.trust-gates/rules.md': '# Target rules MUST NOT be loaded in external mode\n',
+    });
+    git(extTarget, ['remote', 'add', 'origin', 'https://github.com/example-org/ext-rules.git']);
+    const extWs = path.join(root, 'ext-rules-ws');
+    writeJson(path.join(extWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/ext-rules',
+      rulesFile: 'conventions.md',
+      receiptPath: 'conventions.md',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const convPath = path.join(extWs, 'conventions.md');
+    const convOrig = '# External Conventions\n\nDo not truncate me!\n';
+    fs.writeFileSync(convPath, convOrig, 'utf8');
+
+    const colRun = runCli(RUN_GATES, ['--repo', extTarget, '--workspace', extWs, '--quiet']);
+    assert.equal(colRun.status, 1);
+    assert.match(colRun.json.rules_error, /rules_collision/i);
+    assert.equal(fs.readFileSync(convPath, 'utf8'), convOrig, 'rulesFile must NEVER be truncated by receiptPath');
+
+    // Fix receiptPath -> external run succeeds AND ignores target/.trust-gates/rules.md
+    writeJson(path.join(extWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/ext-rules',
+      rulesFile: 'conventions.md',
+      receiptPath: 'runtime/receipt.json',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const extOk = runCli(RUN_GATES, ['--repo', extTarget, '--workspace', extWs, '--quiet']);
+    assert.equal(extOk.status, 0, extOk.stderr);
+    assert.equal(extOk.json.rules_file, 'conventions.md');
+    assert.equal('rules_linked_files' in extOk.json, false);
+  });
+
+  it('closes Round 1 white-box audit regressions (ratchet bypass, --no-index, receipt collisions, blocked state, v2 strictness, links, and worktree runtime)', () => {
+    const root = makeTempDir('tg-v2-audit-');
+
+    // 1. In-repo explicit --config cannot bypass committed .trust-gates/config.json or cross-path trust-gates.json ratchet
+    const ratchetRepo = initRepo(path.join(root, 'ratchet-bypass'), {
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:lint', command: 'node -e "process.exit(1)"', budgetMs: 5000 }],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+    });
+    const extEmptyCfg = writeJson(path.join(root, 'empty-bypass.json'), {
+      version: 2, ref: V2_REF, receiptPath: null, gates: [],
+    });
+    const bypassRun = runCli(RUN_GATES, ['--repo', ratchetRepo, '--config', extEmptyCfg, '--quiet']);
+    assert.equal(bypassRun.status, 2);
+    assert.equal(bypassRun.json.gate_weakening.detected, true);
+    assert.ok(bypassRun.json.gate_weakening.violations.some(v => /removed gate "L0:lint"/.test(v)));
+
+    const crossRepo = initRepo(path.join(root, 'cross-explicit'), {
+      'trust-gates.json': JSON.stringify({
+        version: 1, receiptPath: null,
+        gates: [
+          { id: 'L0:a', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+          { id: 'L1:b', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+        ],
+      }, null, 2),
+    });
+    fs.rmSync(path.join(crossRepo, 'trust-gates.json'));
+    writeJson(path.join(crossRepo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null,
+      gates: [{ id: 'L0:a', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    fs.writeFileSync(path.join(crossRepo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+    const crossExplicit = runCli(GATE_CHECK, ['--repo', crossRepo, '--config', '.trust-gates/config.json']);
+    assert.equal(crossExplicit.status, 2);
+    assert.equal(crossExplicit.json.gate_weakening.detected, true);
+    assert.ok(crossExplicit.json.gate_weakening.violations.some(v => /removed gate "L1:b"/.test(v)));
+
+    // 2. Force-tracked .trust-gates/ files matched by root .gitignore MUST be caught (--no-index)
+    const forceRepo = initRepo(path.join(root, 'force-tracked'), {
+      '.gitignore': '.trust-gates/\n',
+    });
+    writeJson(path.join(forceRepo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    fs.writeFileSync(path.join(forceRepo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+    fs.writeFileSync(path.join(forceRepo, '.trust-gates/rules.md'), '# Force tracked\n', 'utf8');
+    git(forceRepo, ['add', '-f', '.trust-gates/config.json', '.trust-gates/.gitignore', '.trust-gates/rules.md']);
+    git(forceRepo, ['commit', '-m', 'force track ignored trust-gates']);
+    const forceInspect = runCli(INSPECT_SETUP, ['--repo', forceRepo, '--target-ref', V2_REF]);
+    assert.equal(forceInspect.status, 1);
+    assert.equal(forceInspect.json.state, 'broken');
+    assert.equal(forceInspect.json.gitignore.ignoresTrackedFiles, true);
+    const forceCheck = runCli(GATE_CHECK, ['--repo', forceRepo]);
+    assert.equal(forceCheck.status, 1);
+    assert.match(forceCheck.json.rules_error, /gitignore/i);
+
+    // 3. v2 config requires gates array AND v2 filenames reject version: 1
+    const v2StrictRepo = initRepo(path.join(root, 'v2-strict'), {
+      '.trust-gates/config.json': JSON.stringify({ version: 2, ref: V2_REF }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+    });
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', v2StrictRepo, '--target-ref', V2_REF]).json.state, 'broken');
+    assert.equal(runCli(GATE_CHECK, ['--repo', v2StrictRepo]).status, 1);
+
+    const extStrictWs = path.join(root, 'ext-strict-ws');
+    const extStrictRepo = initRepo(path.join(root, 'ext-strict-repo'));
+    git(extStrictRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/strict-ext.git']);
+    writeJson(path.join(extStrictWs, 'config.json'), {
+      version: 1, gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', extStrictRepo, '--workspace', extStrictWs, '--target-ref', V2_REF], {
+      env: { TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' },
+    }).json.state, 'broken');
+    assert.equal(runCli(GATE_CHECK, ['--repo', extStrictRepo, '--workspace', extStrictWs]).status, 1);
+    writeJson(path.join(extStrictWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/strict-ext',
+    });
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', extStrictRepo, '--workspace', extStrictWs, '--target-ref', V2_REF], {
+      env: { TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' },
+    }).json.state, 'broken');
+    assert.equal(runCli(GATE_CHECK, ['--repo', extStrictRepo, '--workspace', extStrictWs]).status, 1);
+
+    // 4. CLI --receipt override supersedes project receiptPath="rules.md" collision cleanly
+    const cliOvWs = path.join(root, 'cli-override-ws');
+    const cliOvRepo = initRepo(path.join(root, 'cli-override-repo'));
+    git(cliOvRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/cli-ov.git']);
+    writeJson(path.join(cliOvWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/cli-ov',
+      receiptPath: 'rules.md',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const ovRulesOrig = '# Keep Rules\n';
+    fs.writeFileSync(path.join(cliOvWs, 'rules.md'), ovRulesOrig, 'utf8');
+    const ovRun = runCli(RUN_GATES, ['--repo', cliOvRepo, '--workspace', cliOvWs, '--receipt', 'runtime/report.json', '--quiet']);
+    assert.equal(ovRun.status, 0, ovRun.stderr);
+    assert.equal(ovRun.json.overall_status, 'passed');
+    assert.equal(ovRun.json.rules_error, undefined);
+    assert.equal(fs.readFileSync(path.join(cliOvWs, 'rules.md'), 'utf8'), ovRulesOrig);
+    assert.equal(fs.existsSync(path.join(cliOvWs, 'runtime/report.json')), true);
+
+    // 5. Receipt collision / truncation guards across pre.error, partial rules walk, cfgForRatchet, and post change-gates mutation
+    const baselineBefore = fs.readFileSync(path.join(cliOvWs, 'baseline.json'), 'utf8');
+    // Trigger pre.error via missing --base-config while pointing --receipt at baseline.json and rules.md
+    const preErrBaseCol = runCli(RUN_GATES, [
+      '--repo', cliOvRepo, '--workspace', cliOvWs,
+      '--base-config', path.join(cliOvWs, 'missing-base.json'),
+      '--receipt', path.join(cliOvWs, 'baseline.json'), '--quiet',
+    ]);
+    assert.equal(preErrBaseCol.status, 1);
+    assert.equal(fs.readFileSync(path.join(cliOvWs, 'baseline.json'), 'utf8'), baselineBefore);
+    const preErrRulesCol = runCli(RUN_GATES, [
+      '--repo', cliOvRepo, '--workspace', cliOvWs,
+      '--base-config', path.join(cliOvWs, 'missing-base.json'),
+      '--receipt', path.join(cliOvWs, 'rules.md'), '--quiet',
+    ]);
+    assert.equal(preErrRulesCol.status, 1);
+    assert.equal(fs.readFileSync(path.join(cliOvWs, 'rules.md'), 'utf8'), ovRulesOrig);
+
+    // Invalid external rulesFile inside runtime/ must NEVER truncate receipt or accept ephemeral path
+    const ephemRulesWs = path.join(root, 'ephem-rules-ws');
+    writeJson(path.join(ephemRulesWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/cli-ov',
+      rulesFile: 'runtime/rules.md',
+      receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    fs.mkdirSync(path.join(ephemRulesWs, 'runtime'), { recursive: true });
+    fs.writeFileSync(path.join(ephemRulesWs, 'runtime/rules.md'), '# Ephemeral rules\n', 'utf8');
+    const ephemRulesRes = runCli(RUN_GATES, ['--repo', cliOvRepo, '--workspace', ephemRulesWs, '--quiet']);
+    assert.equal(ephemRulesRes.status, 1);
+    assert.match(ephemRulesRes.json.rules_error, /ephemeral runtime\/ or worktrees\//);
+
+    // Untracked in-repo rules.md + --receipt .trust-gates/rules.md must NEVER truncate rules.md
+    const untrackedRulesRepo = initRepo(path.join(root, 'untracked-rules-trunc'), {
+      '.gitignore': '.trust-gates/\n',
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+    });
+    const untrackedOrig = '# Untracked rules must survive\n';
+    fs.writeFileSync(path.join(untrackedRulesRepo, '.trust-gates/rules.md'), untrackedOrig, 'utf8');
+    const untRes = runCli(RUN_GATES, ['--repo', untrackedRulesRepo, '--receipt', '.trust-gates/rules.md', '--quiet']);
+    assert.equal(untRes.status, 1);
+    assert.equal(fs.readFileSync(path.join(untrackedRulesRepo, '.trust-gates/rules.md'), 'utf8'), untrackedOrig);
+
+    // Gate replacing rules.md with a symlink during run must be caught in post evaluation without writing receipt
+    const mutWs = path.join(root, 'mut-rules-ws');
+    const mutCg = writeJson(path.join(mutWs, 'cg.json'), {
+      version: 1, gates: [{ id: 'CHG:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const mutRules = path.join(mutWs, 'rules.md');
+    fs.writeFileSync(mutRules, '# Clean before run\n', 'utf8');
+    writeJson(path.join(mutWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/cli-ov',
+      receiptPath: 'runtime/receipt.json',
+      gates: [{
+        id: 'L0:mutate',
+        command: `node -e 'const fs=require("node:fs");fs.rmSync(${JSON.stringify(mutRules)});fs.symlinkSync(${JSON.stringify(mutCg)},${JSON.stringify(mutRules)})'`,
+        budgetMs: 5000,
+      }],
+    });
+    const mutRes = runCli(RUN_GATES, ['--repo', cliOvRepo, '--workspace', mutWs, '--change-gates', 'cg.json', '--quiet']);
+    assert.equal(mutRes.status, 1);
+    assert.match(mutRes.json.rules_error, /rules_collision|symbolic link/i);
+    assert.equal(fs.existsSync(path.join(mutWs, 'runtime/receipt.json')), false);
+
+    // 6. state: "blocked" on mode 0000 external dir & unreadable external config.json
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const blkHome = path.join(root, 'blocked-home');
+      const blkRepo = initRepo(path.join(root, 'blocked-repo'));
+      git(blkRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/blocked-ext.git']);
+      const blkEnv = { TRUST_GATES_HOME: blkHome, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' };
+      const blkExtDir = runCli(INSPECT_SETUP, ['--repo', blkRepo, '--external', '--target-ref', V2_REF], { env: blkEnv }).json.external.externalDir;
+      fs.mkdirSync(blkExtDir, { recursive: true });
+      fs.chmodSync(blkExtDir, 0o000);
+      try {
+        const blkExtRes = runCli(INSPECT_SETUP, ['--repo', blkRepo, '--external', '--target-ref', V2_REF], { env: blkEnv });
+        assert.equal(blkExtRes.status, 1);
+        assert.equal(blkExtRes.json.state, 'blocked');
+        const blkAutoRes = runCli(INSPECT_SETUP, ['--repo', blkRepo, '--target-ref', V2_REF], { env: blkEnv });
+        assert.equal(blkAutoRes.status, 1);
+        assert.equal(blkAutoRes.json.state, 'blocked');
+      } finally {
+        fs.chmodSync(blkExtDir, 0o755);
+      }
+      const blkCfgPath = writeJson(path.join(blkExtDir, 'config.json'), {
+        version: 2, ref: V2_REF, repoId: 'github.com/example-org/blocked-ext', receiptPath: null, gates: [],
+      });
+      fs.chmodSync(blkCfgPath, 0o000);
+      try {
+        const blkCfgRes = runCli(INSPECT_SETUP, ['--repo', blkRepo, '--external', '--target-ref', V2_REF], { env: blkEnv });
+        assert.equal(blkCfgRes.status, 1);
+        assert.equal(blkCfgRes.json.state, 'blocked');
+      } finally {
+        fs.chmodSync(blkCfgPath, 0o644);
+      }
+    }
+
+    // 7. Leftover empty .trust-gates/runtime/ must NOT keep valid external binding dormant
+    const dormHome = path.join(root, 'dorm-home');
+    const dormRepo = initRepo(path.join(root, 'dorm-repo'));
+    git(dormRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/dorm-ext.git']);
+    const dormEnv = { TRUST_GATES_HOME: dormHome, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' };
+    const dormExtDir = runCli(INSPECT_SETUP, ['--repo', dormRepo, '--external', '--target-ref', V2_REF], { env: dormEnv }).json.external.externalDir;
+    writeJson(path.join(dormExtDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/dorm-ext', receiptPath: null, gates: [],
+    });
+    fs.mkdirSync(path.join(dormRepo, '.trust-gates/runtime'), { recursive: true });
+    const dormRes = runCli(INSPECT_SETUP, ['--repo', dormRepo, '--target-ref', V2_REF], { env: dormEnv });
+    assert.equal(dormRes.status, 0, dormRes.stderr);
+    assert.equal(dormRes.json.activeMode, 'external');
+    assert.equal(dormRes.json.state, 'up-to-date');
+    assert.equal(dormRes.json.externalBindingDormant, false);
+
+    // 8. Malformed external baseline.json, orphan baseline.json, and standalone legacy trust-gates.baseline.json
+    fs.writeFileSync(path.join(dormExtDir, 'baseline.json'), '{bad json', 'utf8');
+    const badBaseInspect = runCli(INSPECT_SETUP, ['--repo', dormRepo, '--external', '--target-ref', V2_REF], { env: dormEnv });
+    assert.equal(badBaseInspect.status, 1);
+    assert.equal(badBaseInspect.json.state, 'broken');
+    fs.rmSync(path.join(dormExtDir, 'config.json'));
+    const orphanV2Inspect = runCli(INSPECT_SETUP, ['--repo', dormRepo, '--external', '--target-ref', V2_REF], { env: dormEnv });
+    assert.equal(orphanV2Inspect.status, 1);
+    assert.equal(orphanV2Inspect.json.state, 'broken');
+    fs.rmSync(path.join(dormExtDir, 'baseline.json'));
+    writeJson(path.join(dormExtDir, 'trust-gates.baseline.json'), { version: 1, gates: [] });
+    const orphanLegInspect = runCli(INSPECT_SETUP, ['--repo', dormRepo, '--external', '--target-ref', V2_REF], { env: dormEnv });
+    assert.equal(orphanLegInspect.status, 0, orphanLegInspect.stderr);
+    assert.equal(orphanLegInspect.json.state, 'legacy');
+    assert.ok(orphanLegInspect.json.legacyArtifacts.includes('trust-gates.baseline.json'));
+
+    // 9. Root rulesFile symlink rejection & branch-mode non-regular rulesFile rejection
+    const symRulesWs = path.join(root, 'sym-rules-ws');
+    writeJson(path.join(symRulesWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/cli-ov',
+      receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    fs.writeFileSync(path.join(symRulesWs, 'real-rules.md'), '# Real Rules\n', 'utf8');
+    fs.symlinkSync(path.join(symRulesWs, 'real-rules.md'), path.join(symRulesWs, 'rules.md'));
+    const symRulesRes = runCli(GATE_CHECK, ['--repo', cliOvRepo, '--workspace', symRulesWs]);
+    assert.equal(symRulesRes.status, 1);
+    assert.match(symRulesRes.json.rules_error, /symbolic link/i);
+
+    const dirRulesRepo = initRepo(path.join(root, 'dir-rules-branch'), {
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null, rulesFile: 'docs/rules.md',
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+      'docs/rules.md/nested.txt': 'directory masquerading as rules.md\n',
+    });
+    const baseSha = git(dirRulesRepo, ['rev-parse', 'HEAD']);
+    const dirBranchCheck = runCli(GATE_CHECK, ['--repo', dirRulesRepo, '--branch', '--base', baseSha]);
+    assert.equal(dirBranchCheck.status, 1);
+    assert.match(dirBranchCheck.json.rules_error, /regular file/i);
+
+    // 11. Ancestor symlink evasion on .trust-gates/ & replacing protected test file with directory -> exit 2
+    const symDirRepo = initRepo(path.join(root, 'sym-dir-evasion'), {
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+      'tests/unit.test.mjs': 'assert(true);\n',
+    });
+    const fakeTg = path.join(root, 'fake-tg');
+    writeJson(path.join(fakeTg, 'config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    fs.writeFileSync(path.join(fakeTg, '.gitignore'), V2_GI, 'utf8');
+    fs.rmSync(path.join(symDirRepo, '.trust-gates'), { recursive: true, force: true });
+    fs.symlinkSync(fakeTg, path.join(symDirRepo, '.trust-gates'));
+    const symDirCheck = runCli(GATE_CHECK, ['--repo', symDirRepo]);
+    assert.equal(symDirCheck.status, 2);
+    assert.equal(symDirCheck.json.gate_weakening.detected, true);
+
+    // Restore .trust-gates and replace protected test file with a directory -> MUST exit 2 (not EISDIR exit 1)
+    fs.unlinkSync(path.join(symDirRepo, '.trust-gates'));
+    git(symDirRepo, ['checkout', '--', '.trust-gates']);
+    fs.rmSync(path.join(symDirRepo, 'tests/unit.test.mjs'));
+    fs.mkdirSync(path.join(symDirRepo, 'tests/unit.test.mjs'));
+    const dirTestCheck = runCli(GATE_CHECK, ['--repo', symDirRepo]);
+    assert.equal(dirTestCheck.status, 2);
+    assert.equal(dirTestCheck.json.gate_weakening.detected, true);
+
+    // 12. Variant .gitignore negations, receiptPath whitespace/newline parity, linked-worktree runtime receipt isolation, CLI validation
+    fs.rmSync(path.join(symDirRepo, 'tests/unit.test.mjs'), { recursive: true });
+    git(symDirRepo, ['checkout', '--', 'tests/unit.test.mjs']);
+    for (const neg of ['!runtime', '!/runtime/', '!config.local.json', '!*.local.json']) {
+      fs.writeFileSync(path.join(symDirRepo, '.trust-gates/.gitignore'), `${V2_GI}${neg}\n`, 'utf8');
+      assert.equal(runCli(INSPECT_SETUP, ['--repo', symDirRepo, '--target-ref', V2_REF]).json.state, 'broken');
+      const negGc = runCli(GATE_CHECK, ['--repo', symDirRepo]);
+      assert.equal(negGc.status, 2);
+      assert.equal(negGc.json.gate_weakening.detected, true);
+    }
+    git(symDirRepo, ['checkout', '--', '.trust-gates/.gitignore']);
+
+    // receiptPath with surrounding spaces or newline rejected by runtime (AJV parity)
+    assert.equal(runCli(RUN_GATES, ['--repo', symDirRepo, '--receipt', ' report.json ', '--quiet']).status, 1);
+    assert.equal(runCli(RUN_GATES, ['--repo', symDirRepo, '--receipt', 'report\n.json', '--quiet']).status, 1);
+
+    // Linked worktree external mode routes runtime/receipt.json into worktrees/<worktreeKey>/runtime/receipt.json
+    const wtMain = initRepo(path.join(root, 'wt-rt-main'));
+    git(wtMain, ['remote', 'add', 'origin', 'https://github.com/example-org/wt-rt.git']);
+    const wtLinked = path.join(root, 'wt-rt-linked');
+    git(wtMain, ['worktree', 'add', '-b', 'wt-branch', wtLinked]);
+    const wtHome = path.join(root, 'wt-rt-home');
+    const wtEnv = { TRUST_GATES_HOME: wtHome, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' };
+    const wtInspect = runCli(INSPECT_SETUP, ['--repo', wtLinked, '--external', '--target-ref', V2_REF], { env: wtEnv });
+    const wtExtDir = wtInspect.json.external.externalDir;
+    const wtRuntimeDir = wtInspect.json.external.runtimeDir;
+    assert.match(wtRuntimeDir, /worktrees[/\\][^/\\]+[/\\]runtime$/);
+    writeJson(path.join(wtExtDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/wt-rt',
+      receiptPath: 'runtime/receipt.json',
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const wtRun = runCli(RUN_GATES, ['--repo', wtLinked, '--external', '--quiet'], { env: wtEnv });
+    assert.equal(wtRun.status, 0, wtRun.stderr);
+    assert.equal(fs.existsSync(path.join(wtRuntimeDir, 'receipt.json')), true, 'linked worktree receipt must land in worktree runtimeDir');
+    assert.equal(fs.existsSync(path.join(wtExtDir, 'runtime/receipt.json')), false, 'linked worktree receipt must not pollute shared workspace runtime');
+
+    // CLI validation rejects empty --workspace and moving --target-ref up front even on uninitialized repos
+    const freshUninit = initRepo(path.join(root, 'fresh-uninit'));
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', freshUninit, '--workspace', '']).status, 1);
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', freshUninit, '--target-ref', 'main']).status, 1);
+
+    // unsupportedKeysOnly + custom rulesFile + unapproved gate_weakening + colliding --receipt must exit 2 AND never truncate rulesFile
+    const cfgForRatchetRepo = initRepo(path.join(root, 'cfg-ratchet-rules'), {
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null, rulesFile: 'docs/custom-rules.md',
+        gates: [
+          { id: 'L0:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+          { id: 'L1:drop', command: 'node -e "process.exit(0)"', budgetMs: 5000 },
+        ],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+      'docs/custom-rules.md': '# Custom Rules\nMust survive weakening + extra key.\n',
+    });
+    const customRulesOrig = fs.readFileSync(path.join(cfgForRatchetRepo, 'docs/custom-rules.md'), 'utf8');
+    writeJson(path.join(cfgForRatchetRepo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null, rulesFile: 'docs/custom-rules.md', extraUnsupportedKey: true,
+      gates: [{ id: 'L0:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const ratchCol = runCli(RUN_GATES, ['--repo', cfgForRatchetRepo, '--receipt', 'docs/custom-rules.md', '--quiet']);
+    assert.equal(ratchCol.status, 2);
+    assert.equal(ratchCol.json.gate_weakening.detected, true);
+    assert.match(ratchCol.json.rules_error, /rules_collision/i);
+    assert.equal(fs.readFileSync(path.join(cfgForRatchetRepo, 'docs/custom-rules.md'), 'utf8'), customRulesOrig);
+
+    // Canonical repoId parity between normalizeRepoId and trust-gates.external.schema.json
+    assert.equal(normalizeRepoId('git.company:2222/team'), null);
+    assert.equal(normalizeRepoId('github.com/onlyone'), null);
+    assert.equal(normalizeRepoId('git.company:2222/team/repo'), 'git.company:2222/team/repo');
+    assert.equal(normalizeRepoId('a:80/org/repo'), 'a:80/org/repo');
+    assert.equal(normalizeRepoId('C:\\repos\\app'), null);
+  });
+
+  it('closes Round 2 adversarial audit regressions (receipt/hardlink safety, ..filename, multiline MD, ref/NUL/ignore/postflight/ratchet)', () => {
+    const root = makeTempDir('tg-v2-audit-r2-');
+    const repo = initRepo(path.join(root, 'target-r2'));
+    git(repo, ['remote', 'add', 'origin', 'https://github.com/example-org/r2-demo.git']);
+
+    // 1. Invalid config (gates: null) + custom rulesFile + colliding --receipt never truncates rulesFile
+    const ws1 = path.join(root, 'ws-invalid-cfg');
+    writeJson(path.join(ws1, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r2-demo',
+      rulesFile: 'author.md', gates: null,
+    });
+    const authorPath = path.join(ws1, 'author.md');
+    fs.writeFileSync(authorPath, '# Keep author policy\n', 'utf8');
+    const invCfgRun = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws1, '--receipt', 'author.md', '--quiet']);
+    assert.equal(invCfgRun.status, 1);
+    assert.equal(fs.readFileSync(authorPath, 'utf8'), '# Keep author policy\n');
+
+    // 2. Fatal pre.error (--repo /missing) never truncates --config or external files
+    const outCfg = writeJson(path.join(root, 'outside-cfg.json'), { version: 2, ref: V2_REF, gates: [] });
+    const outCfgOrig = fs.readFileSync(outCfg, 'utf8');
+    const missingRepoRun = runCli(RUN_GATES, ['--repo', path.join(root, 'does-not-exist'), '--config', outCfg, '--receipt', outCfg, '--quiet']);
+    assert.equal(missingRepoRun.status, 1);
+    assert.equal(fs.readFileSync(outCfg, 'utf8'), outCfgOrig);
+
+    // 3. Global override, inactive canonical config, and absent default rules.md are protected from receipt overwrite
+    const ws3 = path.join(root, 'ws-protected');
+    const xdgDir = path.join(root, 'xdg-r2');
+    const globalCfgPath = writeJson(path.join(xdgDir, 'trust-gates', 'config.json'), { version: 2, receiptPath: null });
+    const globalOrig = fs.readFileSync(globalCfgPath, 'utf8');
+    writeJson(path.join(ws3, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r2-demo', receiptPath: null, gates: [],
+    });
+    const canonOrig = fs.readFileSync(path.join(ws3, 'config.json'), 'utf8');
+    writeJson(path.join(ws3, 'alternate.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r2-demo', receiptPath: null, gates: [],
+    });
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', ws3, '--receipt', globalCfgPath, '--quiet'], { env: { XDG_CONFIG_HOME: xdgDir } }).status, 1);
+    assert.equal(fs.readFileSync(globalCfgPath, 'utf8'), globalOrig);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', ws3, '--config', 'alternate.json', '--receipt', 'config.json', '--quiet']).status, 1);
+    assert.equal(fs.readFileSync(path.join(ws3, 'config.json'), 'utf8'), canonOrig);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', ws3, '--receipt', 'rules.md', '--quiet']).status, 1);
+    assert.equal(fs.existsSync(path.join(ws3, 'rules.md')), false);
+
+    // 4. Hard-link alias to rules.md (nlink=2) is refused before truncation
+    const hlRules = path.join(ws3, 'rules.md');
+    const hlAlias = path.join(ws3, 'runtime', 'hardlink-receipt.json');
+    fs.writeFileSync(hlRules, '# Hardlink protected\n', 'utf8');
+    fs.mkdirSync(path.dirname(hlAlias), { recursive: true });
+    fs.linkSync(hlRules, hlAlias);
+    const hlRun = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws3, '--receipt', 'runtime/hardlink-receipt.json', '--quiet']);
+    assert.equal(hlRun.status, 1);
+    assert.match(hlRun.json.error, /hard-linked/i);
+    assert.equal(fs.readFileSync(hlRules, 'utf8'), '# Hardlink protected\n');
+    fs.unlinkSync(hlAlias);
+    fs.unlinkSync(hlRules);
+
+    // 5. Dot-prefixed ..receipt.json and ..change.json inside repo are NOT treated as outside repo
+    const dotRepo = initRepo(path.join(root, 'dot-prefix-repo'), {
+      '.trust-gates/config.json': JSON.stringify({ version: 2, ref: V2_REF, receiptPath: null, gates: [] }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+      '..receipt.json': '{"keep":true}\n',
+      '..change.json': JSON.stringify({ version: 1, gates: [{ id: 'CHG:1', command: 'node -e "process.exit(0)"' }] }),
+    });
+    const dotReceiptRes = runCli(RUN_GATES, ['--repo', dotRepo, '--receipt', '..receipt.json', '--quiet']);
+    assert.equal(dotReceiptRes.status, 1);
+    assert.match(dotReceiptRes.json.config_error ?? dotReceiptRes.json.error, /Git-tracked path/i);
+    assert.equal(fs.readFileSync(path.join(dotRepo, '..receipt.json'), 'utf8'), '{"keep":true}\n');
+    const dotCgRes = runCli(GATE_CHECK, ['--repo', dotRepo, '--change-gates', '..change.json']);
+    assert.equal(dotCgRes.status, 1);
+    assert.match(dotCgRes.json.change_gates_error, /Git-tracked path/i);
+
+    // 6. Invalid UTF-8 in rules.md fails closed cleanly
+    const badUtfRulesWs = path.join(root, 'bad-utf-rules-ws');
+    writeJson(path.join(badUtfRulesWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r2-demo', receiptPath: null, gates: [],
+    });
+    fs.writeFileSync(path.join(badUtfRulesWs, 'rules.md'), Buffer.from([0x23, 0x20, 0xff, 0x0a]));
+    const badUtfRulesRes = runCli(GATE_CHECK, ['--repo', repo, '--workspace', badUtfRulesWs]);
+    assert.equal(badUtfRulesRes.status, 1);
+    assert.match(badUtfRulesRes.json.rules_error, /valid UTF-8/);
+
+    // 7. Historical v1 baseline with legacy whitespace receiptPath still enforces gate ratchet
+    const histRepo = initRepo(path.join(root, 'hist-ws-receipt'), {
+      'trust-gates.json': JSON.stringify({
+        version: 1, receiptPath: ' old.json ',
+        gates: [{ id: 'L0:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    const emptyAlt = writeJson(path.join(root, 'empty-alt.json'), { version: 2, ref: V2_REF, receiptPath: null, gates: [] });
+    const histRun = runCli(GATE_CHECK, ['--repo', histRepo, '--config', emptyAlt]);
+    assert.equal(histRun.status, 2);
+    assert.equal(histRun.json.gate_weakening.detected, true);
+
+    // 8. Absolute --config enforces v2 expectedVersion, cannot bypass dual_config_conflict, and cannot hide canonical weakening
+    const absRepo = initRepo(path.join(root, 'abs-cfg-repo'), {
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:canon', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+    });
+    // Weakening canonical config while supplying strong external copy still triggers gate_weakening (exit 2)
+    const strongCopy = writeJson(path.join(root, 'strong-copy.json'), {
+      version: 2, ref: V2_REF, receiptPath: null,
+      gates: [{ id: 'L0:canon', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    writeJson(path.join(absRepo, '.trust-gates/config.json'), { version: 2, ref: V2_REF, receiptPath: null, gates: [] });
+    const shadowCheck = runCli(GATE_CHECK, ['--repo', absRepo, '--config', strongCopy]);
+    assert.equal(shadowCheck.status, 2);
+    assert.equal(shadowCheck.json.gate_weakening.detected, true);
+
+    // Dual config conflict cannot be bypassed via explicit --config
+    git(absRepo, ['checkout', '--', '.trust-gates/config.json']);
+    writeJson(path.join(absRepo, 'trust-gates.json'), { version: 1, receiptPath: null, gates: [] });
+    assert.equal(runCli(GATE_CHECK, ['--repo', absRepo, '--config', '.trust-gates/config.json']).status, 1);
+    fs.rmSync(path.join(absRepo, 'trust-gates.json'));
+
+    // Absolute path to v1 payload inside .trust-gates/config.json fails version check
+    writeJson(path.join(absRepo, '.trust-gates/config.json'), { version: 1, receiptPath: null, gates: [] });
+    const absV1 = runCli(GATE_CHECK, ['--repo', absRepo, '--config', path.join(absRepo, '.trust-gates/config.json')]);
+    assert.equal(absV1.status, 2); // also triggers weakening vs committed base
+    assert.match(absV1.json.config_error, /Config version must be 2/);
+    git(absRepo, ['checkout', '--', '.trust-gates/config.json']);
+
+    // 9. Postflight detects mid-run working-tree mutation, added unexecuted gate, deleted baseline, receipt change, and change_gates_error
+    const postRepo = initRepo(path.join(root, 'post-mut-repo'), { 'app.txt': 'v1\n' });
+    git(postRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/post-mut.git']);
+    const postWs = path.join(root, 'post-mut-ws');
+    const appPath = path.join(postRepo, 'app.txt');
+    writeJson(path.join(postWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/post-mut', receiptPath: 'runtime/r.json',
+      gates: [{ id: 'L0:mut-tree', command: `node -e 'require("node:fs").writeFileSync(${JSON.stringify(appPath)}, "v2\\n")'`, budgetMs: 5000 }],
+    });
+    const treeMutRun = runCli(RUN_GATES, ['--repo', postRepo, '--workspace', postWs, '--quiet']);
+    assert.equal(treeMutRun.status, 1);
+    assert.match(treeMutRun.json.error, /working_tree_mutated_during_run/);
+    git(postRepo, ['checkout', '--', 'app.txt']);
+
+    const postWs2 = path.join(root, 'post-mut-ws2');
+    const cfg2Path = path.join(postWs2, 'config.json');
+    writeJson(cfg2Path, {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/post-mut', receiptPath: null,
+      gates: [{
+        id: 'L0:add-gate',
+        command: `node -e 'const fs=require("node:fs");const c=JSON.parse(fs.readFileSync(${JSON.stringify(cfg2Path)},"utf8"));c.gates.push({id:"L1:unrun",command:"exit 1"});fs.writeFileSync(${JSON.stringify(cfg2Path)},JSON.stringify(c))'`,
+        budgetMs: 5000,
+      }],
+    });
+    const addGateRun = runCli(RUN_GATES, ['--repo', postRepo, '--workspace', postWs2, '--quiet']);
+    assert.equal(addGateRun.status, 1);
+    assert.match(addGateRun.json.error, /config_gates_mutated_during_run/);
+
+    // Mid-run baseline deletion
+    const postWs3 = path.join(root, 'post-mut-ws3');
+    const base3Path = path.join(postWs3, 'baseline.json');
+    const ws3Cfg = {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/post-mut', receiptPath: null,
+      gates: [{ id: 'L0:del-base', command: `node -e 'require("node:fs").rmSync(${JSON.stringify(base3Path)})'`, budgetMs: 5000 }],
+    };
+    writeJson(path.join(postWs3, 'config.json'), ws3Cfg);
+    writeJson(base3Path, ws3Cfg);
+    const delBaseRun = runCli(RUN_GATES, ['--repo', postRepo, '--workspace', postWs3, '--quiet']);
+    assert.equal(delBaseRun.status, 1);
+    assert.match(delBaseRun.json.error, /baseline_mutated_during_run/);
+
+    // Mid-run receiptPath mutation via config.local.json
+    const postWs4 = path.join(root, 'post-mut-ws4');
+    const local4Path = path.join(postWs4, 'config.local.json');
+    writeJson(path.join(postWs4, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/post-mut', receiptPath: 'runtime/r1.json',
+      gates: [{
+        id: 'L0:mut-receipt',
+        command: `node -e 'require("node:fs").writeFileSync(${JSON.stringify(local4Path)}, JSON.stringify({version:2,receiptPath:"runtime/r2.json"}))'`,
+        budgetMs: 5000,
+      }],
+    });
+    const mutRecRun = runCli(RUN_GATES, ['--repo', postRepo, '--workspace', postWs4, '--quiet']);
+    assert.equal(mutRecRun.status, 1);
+    assert.match(mutRecRun.json.error, /receipt_path_mutated_during_run/);
+    assert.equal(fs.existsSync(path.join(postWs4, 'runtime/r1.json')), false);
+    assert.equal(fs.existsSync(path.join(postWs4, 'runtime/r2.json')), false);
+
+    // Postflight change_gates_error (mid-run corruption of --change-gates)
+    const postWs5 = path.join(root, 'post-mut-ws5');
+    const cg5Path = path.join(postWs5, 'change-gates.json');
+    writeJson(path.join(postWs5, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/post-mut', receiptPath: 'runtime/r5.json',
+      gates: [{ id: 'L0:mut-cg', command: `node -e 'require("node:fs").writeFileSync(${JSON.stringify(cg5Path)}, "{bad")'`, budgetMs: 5000 }],
+    });
+    writeJson(cg5Path, { version: 1, gates: [{ id: 'CHG:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }] });
+    const mutCgRun = runCli(RUN_GATES, ['--repo', postRepo, '--workspace', postWs5, '--change-gates', cg5Path, '--quiet']);
+    assert.equal(mutCgRun.status, 1);
+    assert.match(mutCgRun.json.error, /change_gates_mutated_during_run/);
+    assert.equal(fs.existsSync(path.join(postWs5, 'runtime/r5.json')), false);
+
+    // 10. Literal pathspecs (READM*.md untracked rejected), ignored untracked .trust-gates/config.json rejected, real Git ignore matcher
+    const globRepo = initRepo(path.join(root, 'glob-rules-repo'), {
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null, rulesFile: 'READM*.md', gates: [],
+      }, null, 2),
+      '.trust-gates/.gitignore': V2_GI,
+      'README.md': '# Real readme\n',
+    });
+    fs.writeFileSync(path.join(globRepo, 'READM*.md'), '# Untracked wildcard filename\n', 'utf8');
+    const globCheck = runCli(GATE_CHECK, ['--repo', globRepo]);
+    assert.equal(globCheck.status, 1);
+    assert.match(globCheck.json.rules_error, /untracked/i);
+
+    const igCfgRepo = initRepo(path.join(root, 'ignored-cfg-repo'), { '.gitignore': '.trust-gates/\n' });
+    writeJson(path.join(igCfgRepo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null, gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"' }],
+    });
+    fs.writeFileSync(path.join(igCfgRepo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+    const igCfgCheck = runCli(GATE_CHECK, ['--repo', igCfgRepo]);
+    assert.equal(igCfgCheck.status, 1);
+    assert.match(igCfgCheck.json.config_error, /gitignore/i);
+
+    // Real Git ignore bypasses (!*.json, !**/runtime/, leading whitespace) caught in both inspect-setup and gate-check
+    for (const badGi of [`${V2_GI}!*.json\n`, `${V2_GI}!**/runtime/\n`, '*.local.*\n  runtime/\n']) {
+      fs.writeFileSync(path.join(absRepo, '.trust-gates/.gitignore'), badGi, 'utf8');
+      assert.equal(runCli(INSPECT_SETUP, ['--repo', absRepo, '--target-ref', V2_REF]).json.state, 'broken');
+      const gBad = runCli(GATE_CHECK, ['--repo', absRepo]);
+      assert.equal(gBad.status, 2);
+      assert.equal(gBad.json.gate_weakening.detected, true);
+    }
+    git(absRepo, ['checkout', '--', '.trust-gates/.gitignore']);
+
+    // 11. Moving refs, embedded NUL commands, volatile external dir rejection, dormant invalid TRUST_GATES_HOME, orphan corrupt baseline, inspect receipt collision
+    for (const badRef of ['main', 'refs/heads/main', 'origin/main', 'HEAD~1', 'HEAD^', '@']) {
+      assert.equal(isImmutableRef(badRef), false, `expected moving ref ${badRef} to be rejected`);
+    }
+    assert.equal(isImmutableRef(V2_REF), true);
+    assert.equal(isImmutableRef('v2.0.0'), true);
+
+    const nulWs = path.join(root, 'nul-cmd-ws');
+    writeJson(path.join(nulWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r2-demo', receiptPath: null,
+      gates: [{ id: 'L0:nul', command: 'echo \u0000hi' }],
+    });
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', nulWs]).status, 1);
+
+    // Volatile external workspace rejected by gate-check & run-gates when TRUST_GATES_ALLOW_VOLATILE_EXTERNAL is unset or '0'
+    const volRes = runCli(GATE_CHECK, ['--repo', repo, '--workspace', ws3], { env: { TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '' } });
+    assert.equal(volRes.status, 1);
+    assert.match(volRes.json.error, /volatile temp directory/i);
+    const volRunRes = runCli(RUN_GATES, ['--repo', repo, '--workspace', ws3, '--quiet'], { env: { TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '0' } });
+    assert.equal(volRunRes.status, 1);
+    assert.match(volRunRes.json.error, /volatile temp directory/i);
+
+    // Invalid dormant TRUST_GATES_HOME='~' does not break healthy in-repo inspect-setup
+    const healthyInRepo = runCli(INSPECT_SETUP, ['--repo', absRepo, '--in-repo', '--target-ref', V2_REF], { env: { TRUST_GATES_HOME: '~' } });
+    assert.equal(healthyInRepo.status, 0, healthyInRepo.stderr);
+    assert.equal(healthyInRepo.json.state, 'up-to-date');
+
+    // Corrupt standalone trust-gates.baseline.json returns broken (exit 1), NOT legacy (exit 0)
+    const badOrphWs = path.join(root, 'bad-orphan-ws');
+    fs.mkdirSync(badOrphWs, { recursive: true });
+    fs.writeFileSync(path.join(badOrphWs, 'trust-gates.baseline.json'), '{corrupt', 'utf8');
+    const badOrphRes = runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', badOrphWs, '--target-ref', V2_REF]);
+    assert.equal(badOrphRes.status, 1);
+    assert.equal(badOrphRes.json.state, 'broken');
+
+    // inspect-setup flags receiptPath colliding with config.json or baseline.json as broken
+    const colInspectWs = path.join(root, 'col-inspect-ws');
+    writeJson(path.join(colInspectWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r2-demo', receiptPath: 'config.json', gates: [],
+    });
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', colInspectWs, '--target-ref', V2_REF]).json.state, 'broken');
+
+    // Custom v1 external config seeds trust-gates.baseline.json rather than v2 baseline.json
+    const custV1Ws = path.join(root, 'cust-v1-ws');
+    writeJson(path.join(custV1Ws, 'alternate.json'), { version: 1, receiptPath: null, gates: [] });
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', custV1Ws, '--config', 'alternate.json', '--quiet']).status, 0);
+    assert.equal(fs.existsSync(path.join(custV1Ws, 'trust-gates.baseline.json')), true);
+    assert.equal(fs.existsSync(path.join(custV1Ws, 'baseline.json')), false);
+
+    // ././runtime/receipt.json normalizes into linked worktree runtimeDir
+    const wt2Main = initRepo(path.join(root, 'wt2-main'));
+    git(wt2Main, ['remote', 'add', 'origin', 'https://github.com/example-org/wt2.git']);
+    const wt2Linked = path.join(root, 'wt2-linked');
+    git(wt2Main, ['worktree', 'add', '-b', 'wt2-branch', wt2Linked]);
+    const wt2Home = path.join(root, 'wt2-home');
+    const wt2Env = { TRUST_GATES_HOME: wt2Home };
+    const wt2Info = runCli(INSPECT_SETUP, ['--repo', wt2Linked, '--external', '--target-ref', V2_REF], { env: wt2Env }).json.external;
+    writeJson(path.join(wt2Info.externalDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/wt2', receiptPath: '././runtime/receipt.json', gates: [],
+    });
+    assert.equal(runCli(RUN_GATES, ['--repo', wt2Linked, '--external', '--quiet'], { env: wt2Env }).status, 0);
+    assert.equal(fs.existsSync(path.join(wt2Info.runtimeDir, 'receipt.json')), true);
+    assert.equal(fs.existsSync(path.join(wt2Info.externalDir, 'runtime/receipt.json')), false);
+  });
+
+  it('closes Round 3 adversarial audit regressions (config switch, postflight receipt safety, rules/MD/ref/gitignore/tracking/UTF-8)', () => {
+    const root = makeTempDir('tg-v2-audit-r3-');
+    const repo = initRepo(path.join(root, 'target-r3'), { 'src/app.txt': 'v1\n' });
+    git(repo, ['remote', 'add', 'origin', 'https://github.com/example-org/r3-demo.git']);
+
+    // 1. Mid-run external config switch (trust-gates.json gates:[] -> config.json failing gate) via change gate fails closed
+    const swWs = path.join(root, 'switch-ws');
+    const oldLegPath = path.join(swWs, 'trust-gates.json');
+    const newV2Path = path.join(swWs, 'config.json');
+    const swCgPath = path.join(swWs, 'cg.json');
+    writeJson(oldLegPath, { version: 1, receiptPath: 'runtime/r.json', gates: [] });
+    writeJson(swCgPath, {
+      version: 1,
+      gates: [{
+        id: 'CHG:switch',
+        command: `node -e 'const fs=require("node:fs");fs.rmSync(${JSON.stringify(oldLegPath)});fs.writeFileSync(${JSON.stringify(newV2Path)},JSON.stringify({version:2,ref:${JSON.stringify(V2_REF)},repoId:"github.com/example-org/r3-demo",receiptPath:"runtime/r.json",gates:[{id:"L0:fail",command:"process.exit(1)"}]}))'`,
+        budgetMs: 5000,
+      }],
+    });
+    const swHash = runCli(GATE_CHECK, ['--repo', repo, '--workspace', swWs, '--change-gates', swCgPath]).json.change_gates_hash;
+    const swRun = runCli(RUN_GATES, ['--repo', repo, '--workspace', swWs, '--change-gates', swCgPath, '--expected-change-hash', swHash, '--quiet']);
+    assert.equal(swRun.status, 1);
+    assert.match(swRun.json.error, /config_switched_during_run|config_gates_mutated_during_run/);
+    assert.equal(fs.existsSync(path.join(swWs, 'runtime/r.json')), false);
+
+    // 2. Postflight unapproved weakening preserves exit 2 AND leaves prior receipt untouched (both external & in-repo)
+    const extSelfWs = path.join(root, 'ext-self-weak-ws');
+    const extSelfCfg = path.join(extSelfWs, 'config.json');
+    const extSelfRec = path.join(extSelfWs, 'runtime/r.json');
+    const priorSentinel = '{"prior":"keep-external"}\n';
+    writeJson(extSelfCfg, {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: 'runtime/r.json',
+      gates: [{
+        id: 'L0:self-drop',
+        command: `node -e 'const fs=require("node:fs");const c=JSON.parse(fs.readFileSync(${JSON.stringify(extSelfCfg)},"utf8"));c.gates=[];fs.writeFileSync(${JSON.stringify(extSelfCfg)},JSON.stringify(c))'`,
+        budgetMs: 5000,
+      }],
+    });
+    writeJson(path.join(extSelfWs, 'baseline.json'), JSON.parse(fs.readFileSync(extSelfCfg, 'utf8')));
+    fs.mkdirSync(path.dirname(extSelfRec), { recursive: true });
+    fs.writeFileSync(extSelfRec, priorSentinel, 'utf8');
+    const extSelfRun = runCli(RUN_GATES, ['--repo', repo, '--workspace', extSelfWs, '--quiet']);
+    assert.equal(extSelfRun.status, 2);
+    assert.equal(extSelfRun.json.gate_weakening.detected, true);
+    assert.equal(fs.readFileSync(extSelfRec, 'utf8'), priorSentinel, 'unapproved postflight weakening must NOT overwrite prior receipt');
+
+    const inRepoSelf = initRepo(path.join(root, 'in-repo-self-weak'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: '.trust-gates/runtime/r.json',
+        gates: [{
+          id: 'L0:self-weak',
+          command: `node -e 'const fs=require("node:fs");const p=".trust-gates/config.json";const c=JSON.parse(fs.readFileSync(p,"utf8"));c.gates=[];fs.writeFileSync(p,JSON.stringify(c))'`,
+          budgetMs: 5000,
+        }],
+      }, null, 2),
+    });
+    const inSelfRec = path.join(inRepoSelf, '.trust-gates/runtime/r.json');
+    fs.mkdirSync(path.dirname(inSelfRec), { recursive: true });
+    fs.writeFileSync(inSelfRec, '{"prior":"keep-in-repo"}\n', 'utf8');
+    const inSelfRun = runCli(RUN_GATES, ['--repo', inRepoSelf, '--quiet']);
+    assert.equal(inSelfRun.status, 2, 'in-repo mid-run self-weakening must preserve exit 2 over working_tree_mutated_during_run');
+    assert.equal(inSelfRun.json.gate_weakening.detected, true);
+    assert.equal(fs.readFileSync(inSelfRec, 'utf8'), '{"prior":"keep-in-repo"}\n');
+
+    // 3. Canonical config.json rulesFile protected even under --config alternate.json --receipt policy.md
+    const altRuleWs = path.join(root, 'alt-rule-ws');
+    writeJson(path.join(altRuleWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo',
+      receiptPath: null, rulesFile: 'policy.md', gates: [],
+    });
+    writeJson(path.join(altRuleWs, 'alternate.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: null, gates: [],
+    });
+    const policyPath = path.join(altRuleWs, 'policy.md');
+    fs.writeFileSync(policyPath, '# Canonical Policy\nMust never be overwritten.\n', 'utf8');
+    const altColRun = runCli(RUN_GATES, ['--repo', repo, '--workspace', altRuleWs, '--config', 'alternate.json', '--receipt', 'policy.md', '--quiet']);
+    assert.equal(altColRun.status, 1);
+    assert.match(altColRun.json.config_error ?? altColRun.json.error, /protected Trust Gates path/);
+    assert.equal(fs.readFileSync(policyPath, 'utf8'), '# Canonical Policy\nMust never be overwritten.\n');
+
+    // 4. Root rules.md with arbitrary relative Markdown text does NOT trigger zero-dep Markdown parsing (aligned with OFIDD)
+    const freeMdWs = path.join(root, 'free-md-ws');
+    writeJson(path.join(freeMdWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: null, gates: [],
+    });
+    fs.writeFileSync(path.join(freeMdWs, 'rules.md'), '# Rules\n\n> ~~~\n> [example](nonexistent.md)\n> ~~~\n\nSee [placeholder](future.md).\n', 'utf8');
+    const freeMdInspect = runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', freeMdWs, '--target-ref', V2_REF]);
+    assert.equal(freeMdInspect.status, 0, freeMdInspect.stderr);
+    assert.equal(freeMdInspect.json.state, 'up-to-date');
+    assert.equal(freeMdInspect.json.rules.status, 'ok');
+    assert.equal('linkedFiles' in freeMdInspect.json.rules, false);
+
+    // 5. scripts/trust-gates/lint.mjs deletion triggers gate_weakening (exit 2)
+    const helperRepo = initRepo(path.join(root, 'helper-script-repo'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:lint', command: 'node scripts/trust-gates/lint.mjs', budgetMs: 5000 }],
+      }, null, 2),
+      'scripts/trust-gates/lint.mjs': 'if (false) process.exit(1);\n',
+    });
+    fs.rmSync(path.join(helperRepo, 'scripts/trust-gates/lint.mjs'));
+    const helperChk = runCli(GATE_CHECK, ['--repo', helperRepo]);
+    assert.equal(helperChk.status, 2);
+    assert.equal(helperChk.json.gate_weakening.detected, true);
+    assert.equal(helperChk.json.gate_change.files.includes('scripts/trust-gates/lint.mjs'), true);
+
+    // 6. Fresh v2 bootstrap without .trust-gates/.gitignore or with !*.json fails gate-check & run-gates
+    const noGiRepo = initRepo(path.join(root, 'no-gi-v2-repo'), {
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    const noGiRun = runCli(RUN_GATES, ['--repo', noGiRepo, '--quiet']);
+    assert.equal(noGiRun.status, 1);
+    assert.match(noGiRun.json.config_error, /\.gitignore is missing/);
+    fs.writeFileSync(path.join(noGiRepo, '.trust-gates/.gitignore'), `${V2_GI}!*.json\n`, 'utf8');
+    const negGiRun = runCli(RUN_GATES, ['--repo', noGiRepo, '--human-approved', '--quiet']);
+    assert.equal(negGiRun.status, 1);
+    assert.match(negGiRun.json.config_error, /negating|effectively ignore/i);
+
+    // 7. External mode rejects target dual_config_conflict and canonical v2->v1 downgrade, but keeps untouched legacy whitespace receiptPath
+    const extOkWs = path.join(root, 'ext-ok-ws');
+    writeJson(path.join(extOkWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-ext-target', receiptPath: null, gates: [],
+    });
+    const dualTarget = initRepo(path.join(root, 'dual-ext-target'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    git(dualTarget, ['remote', 'add', 'origin', 'https://github.com/example-org/r3-ext-target.git']);
+    writeJson(path.join(dualTarget, 'trust-gates.json'), { version: 1, receiptPath: null, gates: [] });
+    const dualExtChk = runCli(GATE_CHECK, ['--repo', dualTarget, '--workspace', extOkWs]);
+    assert.equal(dualExtChk.status, 1);
+    assert.match(dualExtChk.json.error, /dual_config_conflict/);
+    fs.rmSync(path.join(dualTarget, 'trust-gates.json'));
+
+    // Replace committed v2 .trust-gates/config.json with v1 payload keeping same gates -> caught under external mode
+    writeJson(path.join(dualTarget, '.trust-gates/config.json'), {
+      version: 1, receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const v1DownChk = runCli(GATE_CHECK, ['--repo', dualTarget, '--workspace', extOkWs]);
+    assert.equal(v1DownChk.status, 2);
+    assert.equal(v1DownChk.json.gate_weakening.detected, true);
+    git(dualTarget, ['checkout', '--', '.trust-gates/config.json']);
+
+    // Untouched legacy v1 config with leading/trailing whitespace receiptPath does NOT false-flag weakening under external mode
+    const wsLegTarget = initRepo(path.join(root, 'ws-leg-target'), {
+      'trust-gates.json': JSON.stringify({
+        version: 1, receiptPath: ' legacy-receipt.json ',
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    git(wsLegTarget, ['remote', 'add', 'origin', 'https://github.com/example-org/r3-ext-target.git']);
+    const wsLegChk = runCli(GATE_CHECK, ['--repo', wsLegTarget, '--workspace', extOkWs]);
+    assert.equal(wsLegChk.status, 0, wsLegChk.stderr);
+    assert.equal(wsLegChk.json.gate_weakening.detected, false);
+
+    // 8. Linked-worktree .//runtime/b.json, ././/runtime/c.json, sub/../runtime/d.json all route into worktree runtimeDir
+    const wt3Main = initRepo(path.join(root, 'wt3-main'));
+    git(wt3Main, ['remote', 'add', 'origin', 'https://github.com/example-org/wt3.git']);
+    const wt3Linked = path.join(root, 'wt3-linked');
+    git(wt3Main, ['worktree', 'add', '-b', 'wt3-branch', wt3Linked]);
+    const wt3Home = path.join(root, 'wt3-home');
+    const wt3Env = { TRUST_GATES_HOME: wt3Home };
+    const wt3Info = runCli(INSPECT_SETUP, ['--repo', wt3Linked, '--external', '--target-ref', V2_REF], { env: wt3Env }).json.external;
+    for (const [relRec, fname] of [
+      ['.//runtime/b.json', 'b.json'],
+      ['././/runtime/c.json', 'c.json'],
+      ['sub/../runtime/d.json', 'd.json'],
+    ]) {
+      writeJson(path.join(wt3Info.externalDir, 'config.json'), {
+        version: 2, ref: V2_REF, repoId: 'github.com/example-org/wt3', receiptPath: relRec, gates: [],
+      });
+      assert.equal(runCli(RUN_GATES, ['--repo', wt3Linked, '--external', '--quiet'], { env: wt3Env }).status, 0);
+      assert.equal(fs.existsSync(path.join(wt3Info.runtimeDir, fname)), true, `${relRec} must land in worktree runtimeDir`);
+      assert.equal(fs.existsSync(path.join(wt3Info.externalDir, 'runtime', fname)), false, `${relRec} must not leak to primary runtimeDir`);
+    }
+
+    // 9. Strict SemVer 2.0.0 immutable ref enforcement (branches, PR refs, non-SemVer, .lock rejected; valid SemVer tags accepted)
+    for (const badRef of [
+      'feat/issue-19-ofidd-aligned-v2', 'refs/pull/42/head', 'REBASE_HEAD', 'v2.0',
+      'v02.1.0', 'v2.0.0-alpha_1', 'v2.0.0-01', 'v2.0.0.lock', 'v2.0.0-rc.lock', 'bad?tag', 'v2.0.0.',
+    ]) {
+      assert.equal(isImmutableRef(badRef), false, `expected ref ${badRef} to be rejected`);
+    }
+    assert.equal(isImmutableRef('v2.0.0'), true);
+    assert.equal(isImmutableRef('2.0.0'), true);
+    assert.equal(isImmutableRef('refs/tags/v2.0.0'), true);
+    assert.equal(isImmutableRef('v2.0.0-rc.1+build.7'), true);
+    assert.equal(isImmutableRef('v2.0.0-0.3.7'), true);
+
+    // 10. Force-tracked ephemeral files (.trust-gates/config.local.json & runtime/) fail BOTH inspect-setup and gate-check
+    const ftRepo = initRepo(path.join(root, 'force-tracked-repo'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    writeJson(path.join(ftRepo, '.trust-gates/config.local.json'), { version: 2, receiptPath: null });
+    git(ftRepo, ['add', '-f', '.trust-gates/config.local.json']);
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', ftRepo, '--target-ref', V2_REF]).json.state, 'broken');
+    const ftGateChk = runCli(GATE_CHECK, ['--repo', ftRepo]);
+    assert.equal(ftGateChk.status, 1);
+    assert.match(ftGateChk.json.config_error, /must not be Git-tracked/);
+
+    // 11. Directory & hardlink receipt targets rejected by inspect-setup and gate-check BEFORE running commands
+    const dirRecWs = path.join(root, 'dir-rec-ws');
+    writeJson(path.join(dirRecWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: 'runtime/r.json', gates: [],
+    });
+    fs.mkdirSync(path.join(dirRecWs, 'runtime/r.json'), { recursive: true });
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', dirRecWs, '--target-ref', V2_REF]).json.state, 'broken');
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', dirRecWs]).status, 1);
+
+    const hlWs = path.join(root, 'hl-rec-ws');
+    writeJson(path.join(hlWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: 'runtime/hl.json', gates: [],
+    });
+    fs.mkdirSync(path.join(hlWs, 'runtime'), { recursive: true });
+    const hlOrig = path.join(hlWs, 'keep.txt');
+    fs.writeFileSync(hlOrig, 'keep\n', 'utf8');
+    fs.linkSync(hlOrig, path.join(hlWs, 'runtime/hl.json'));
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', hlWs, '--target-ref', V2_REF]).json.state, 'broken');
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', hlWs]).status, 1);
+
+    // gate-check rejects receiptPath colliding with baseline.json
+    const baseColWs = path.join(root, 'base-col-ws');
+    writeJson(path.join(baseColWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: 'baseline.json', gates: [],
+    });
+    const baseColChk = runCli(GATE_CHECK, ['--repo', repo, '--workspace', baseColWs]);
+    assert.equal(baseColChk.status, 1);
+    assert.match(baseColChk.json.config_error, /protected Trust Gates path/);
+
+    // 12. Arbitrary explicit v1 --base-config named /old/baseline.json works AND explicit --base-config never seeds trust-gates.baseline.json
+    const oldDir = path.join(root, 'old');
+    const oldV1Base = writeJson(path.join(oldDir, 'baseline.json'), { version: 1, receiptPath: null, gates: [] });
+    const seedWs = path.join(root, 'no-seed-ws');
+    writeJson(path.join(seedWs, 'baseline.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: null, gates: [],
+    });
+    writeJson(path.join(seedWs, 'custom-v1.json'), { version: 1, receiptPath: null, gates: [] });
+    const noSeedRun = runCli(RUN_GATES, [
+      '--repo', repo, '--workspace', seedWs, '--config', 'custom-v1.json', '--base-config', oldV1Base, '--quiet',
+    ]);
+    assert.equal(noSeedRun.status, 0, noSeedRun.stderr);
+    assert.equal(fs.existsSync(path.join(seedWs, 'trust-gates.baseline.json')), false);
+
+    // 13. Orphan corrupt config.local.json -> broken; corrupt in-repo legacy trust-gates.json -> broken (exit 1); invalid UTF-8 0xff rejected; reserved local host rejected
+    const orphLocWs = path.join(root, 'orph-loc-ws');
+    fs.mkdirSync(orphLocWs, { recursive: true });
+    fs.writeFileSync(path.join(orphLocWs, 'config.local.json'), '{bad', 'utf8');
+    const orphLocRes = runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', orphLocWs, '--target-ref', V2_REF]);
+    assert.equal(orphLocRes.status, 1);
+    assert.equal(orphLocRes.json.state, 'broken');
+
+    const badLegRepo = initRepo(path.join(root, 'bad-leg-repo'), { 'trust-gates.json': '{not-json' });
+    const badLegInspect = runCli(INSPECT_SETUP, ['--repo', badLegRepo, '--target-ref', V2_REF]);
+    assert.equal(badLegInspect.status, 1);
+    assert.equal(badLegInspect.json.state, 'broken');
+
+    const badUtfWs = path.join(root, 'bad-utf8-ws');
+    fs.mkdirSync(badUtfWs, { recursive: true });
+    fs.writeFileSync(
+      path.join(badUtfWs, 'config.json'),
+      Buffer.concat([
+        Buffer.from(`{"version":2,"ref":"${V2_REF}","repoId":"github.com/example-org/r3-demo","receiptPath":null,"gates":[{"id":"L0:`),
+        Buffer.from([0xff]),
+        Buffer.from('","command":"true"}]}'),
+      ])
+    );
+    const badUtfChk = runCli(GATE_CHECK, ['--repo', repo, '--workspace', badUtfWs]);
+    assert.equal(badUtfChk.status, 1);
+    assert.match(badUtfChk.json.config_error, /valid UTF-8/);
+
+    assert.equal(normalizeRepoId('ssh://local:2222/org/repo'), null);
+    assert.equal(normalizeRepoId('https://local/org/repo'), null);
+    assert.equal(normalizeRepoId('local/org/repo'), null);
+    assert.equal(normalizeRepoId('LOCAL/org/repo'), null);
+
+    // 14. Round 4 parity regressions: --branch UTF-8/BOM, monorepo subdir tracked ephemeral, ignored .gitignore, legacy local override, orphan broken>legacy, strict volatile opt-in
+    // 14a. --branch mode matches disk UTF-8 & BOM decoding (rejects 0xff rules/config, accepts UTF-8 BOM config)
+    const encRepo = initRepo(path.join(root, 'enc-parity-repo'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({ version: 2, ref: V2_REF, receiptPath: null, gates: [] }, null, 2),
+    });
+    const encBase = git(encRepo, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(encRepo, '.trust-gates/rules.md'), Buffer.from([0x23, 0x20, 0xff, 0x0a]));
+    git(encRepo, ['add', '.trust-gates/rules.md']);
+    git(encRepo, ['commit', '-m', 'add invalid utf8 rules']);
+    assert.equal(runCli(GATE_CHECK, ['--repo', encRepo]).status, 1);
+    const encBranchRules = runCli(GATE_CHECK, ['--repo', encRepo, '--branch', '--base', encBase]);
+    assert.equal(encBranchRules.status, 1);
+    assert.match(encBranchRules.json.rules_error, /valid UTF-8/);
+    fs.rmSync(path.join(encRepo, '.trust-gates/rules.md'));
+    git(encRepo, ['rm', '.trust-gates/rules.md']);
+    // BOM-prefixed valid JSON config succeeds identically in uncommitted AND --branch modes
+    const bomPayload = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(JSON.stringify({ version: 2, ref: V2_REF, receiptPath: null, gates: [] }, null, 2)),
+    ]);
+    fs.writeFileSync(path.join(encRepo, '.trust-gates/config.json'), bomPayload);
+    git(encRepo, ['add', '.trust-gates/config.json']);
+    git(encRepo, ['commit', '-m', 'bom config']);
+    assert.equal(runCli(GATE_CHECK, ['--repo', encRepo, '--human-approved']).status, 0);
+    assert.equal(runCli(GATE_CHECK, ['--repo', encRepo, '--branch', '--base', encBase, '--human-approved']).status, 0);
+
+    // 14b. Monorepo subdirectory force-tracked ephemeral file caught by BOTH inspect-setup and gate-check
+    const monoRepo = initRepo(path.join(root, 'mono-eph-repo'), {
+      'packages/app/.trust-gates/.gitignore': V2_GI,
+      'packages/app/.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null, gates: [],
+      }, null, 2),
+    });
+    const appDir = path.join(monoRepo, 'packages/app');
+    writeJson(path.join(appDir, '.trust-gates/config.local.json'), { version: 2, receiptPath: null });
+    git(monoRepo, ['add', '-f', 'packages/app/.trust-gates/config.local.json']);
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', appDir, '--target-ref', V2_REF]).json.state, 'broken');
+    const monoGate = runCli(GATE_CHECK, ['--repo', appDir]);
+    assert.equal(monoGate.status, 1);
+    assert.match(monoGate.json.config_error, /must not be Git-tracked/);
+
+    // 14c. Root .gitignore ignoring .trust-gates/.gitignore caught by BOTH inspect-setup and gate-check
+    const igGiRepo = initRepo(path.join(root, 'ignored-gi-repo'), {
+      '.gitignore': '.trust-gates/.gitignore\n',
+      '.trust-gates/config.json': JSON.stringify({ version: 2, ref: V2_REF, receiptPath: null, gates: [] }, null, 2),
+    });
+    fs.writeFileSync(path.join(igGiRepo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', igGiRepo, '--target-ref', V2_REF]).json.state, 'broken');
+    const igGiGate = runCli(GATE_CHECK, ['--repo', igGiRepo]);
+    assert.equal(igGiGate.status, 1);
+    assert.match(igGiGate.json.config_error, /\.gitignore is matched by \.gitignore/);
+
+    // 14d. In-repo corrupt or standalone orphan trust-gates.local.json returns broken (exit 1), NOT legacy
+    const legLocalRepo = initRepo(path.join(root, 'leg-local-repo'), {
+      'trust-gates.json': JSON.stringify({ version: 1, receiptPath: null, gates: [] }, null, 2),
+      'trust-gates.local.json': '{bad',
+    });
+    const legLocalRes = runCli(INSPECT_SETUP, ['--repo', legLocalRepo, '--target-ref', V2_REF]);
+    assert.equal(legLocalRes.status, 1);
+    assert.equal(legLocalRes.json.state, 'broken');
+    const orphInRepoLocal = initRepo(path.join(root, 'orph-leg-local-repo'), {
+      'trust-gates.local.json': JSON.stringify({ version: 1, receiptPath: null }),
+    });
+    const orphInRepoRes = runCli(INSPECT_SETUP, ['--repo', orphInRepoLocal, '--target-ref', V2_REF]);
+    assert.equal(orphInRepoRes.status, 1);
+    assert.equal(orphInRepoRes.json.state, 'broken');
+
+    // 14e. External valid orphan config.local.json + valid orphan trust-gates.baseline.json returns broken (broken > legacy)
+    const orphComboWs = path.join(root, 'orph-combo-ws');
+    writeJson(path.join(orphComboWs, 'config.local.json'), { version: 2, receiptPath: null });
+    writeJson(path.join(orphComboWs, 'trust-gates.baseline.json'), { version: 1, receiptPath: null, gates: [] });
+    const orphComboRes = runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', orphComboWs, '--target-ref', V2_REF]);
+    assert.equal(orphComboRes.status, 1);
+    assert.equal(orphComboRes.json.state, 'broken');
+
+    // 14f. TRUST_GATES_ALLOW_VOLATILE_EXTERNAL enforces strict literal '1' or 'true' (rejects 'TRUE' and ' true ')
+    for (const nonLiteral of ['TRUE', ' true ', 'yes']) {
+      const volBad = runCli(GATE_CHECK, ['--repo', repo, '--workspace', extOkWs], {
+        env: { TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: nonLiteral },
+      });
+      assert.equal(volBad.status, 1, `expected volatile opt-in ${JSON.stringify(nonLiteral)} to be rejected`);
+      assert.match(volBad.json.error, /volatile temp directory/i);
+    }
+
+    // 15. Round 5 closing regressions: historical non-UTF8 baseline, malformed HEAD config, --config alternate.json v2/change-gates bypasses,
+    //     *.local.* edge names, partial !foo.* negation, BOM/0xff .gitignore, branch-mode ignored rules.md, mixed-layout & legacy receipt/rules, orphan EPERM priority
+    // 15a. Committed legacy v1 baseline with 0xff in receiptPath is NOT dropped when running --config alternate.json
+    const histNonUtfRepo = initRepo(path.join(root, 'hist-nonutf-repo'));
+    fs.writeFileSync(
+      path.join(histNonUtfRepo, 'trust-gates.json'),
+      Buffer.concat([
+        Buffer.from('{"version":1,"receiptPath":"rec-'),
+        Buffer.from([0xff]),
+        Buffer.from('.json","gates":[{"id":"L0:keep","command":"node -e \\"process.exit(0)\\"","budgetMs":5000}]}'),
+      ])
+    );
+    git(histNonUtfRepo, ['add', 'trust-gates.json']);
+    git(histNonUtfRepo, ['commit', '-m', 'legacy v1 with non-utf8 receiptPath']);
+    const histAltEmpty = writeJson(path.join(root, 'hist-alt-empty.json'), { version: 2, ref: V2_REF, receiptPath: null, gates: [] });
+    const histNonUtfRun = runCli(RUN_GATES, ['--repo', histNonUtfRepo, '--config', histAltEmpty, '--quiet']);
+    assert.equal(histNonUtfRun.status, 2, 'historical v1 baseline with 0xff receiptPath must NOT be dropped');
+    assert.equal(histNonUtfRun.json.gate_weakening.detected, true);
+
+    // Malformed UTF-8 in current HEAD config fails closed in --branch mode too
+    const badHeadCfgRepo = initRepo(path.join(root, 'bad-head-cfg-repo'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({ version: 2, ref: V2_REF, receiptPath: null, gates: [] }, null, 2),
+    });
+    const badHeadBase = git(badHeadCfgRepo, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(
+      path.join(badHeadCfgRepo, '.trust-gates/config.json'),
+      Buffer.concat([
+        Buffer.from(`{"version":2,"ref":"${V2_REF}","receiptPath":null,"gates":[{"id":"L0:`),
+        Buffer.from([0xff]),
+        Buffer.from('","command":"true"}]}'),
+      ])
+    );
+    git(badHeadCfgRepo, ['add', '.trust-gates/config.json']);
+    git(badHeadCfgRepo, ['commit', '-m', 'invalid utf8 head config']);
+    const badHeadChk = runCli(GATE_CHECK, ['--repo', badHeadCfgRepo, '--branch', '--base', badHeadBase]);
+    assert.equal(badHeadChk.status, 2);
+    assert.equal(badHeadChk.json.gate_weakening.detected, true);
+    assert.match(badHeadChk.json.config_error, /valid UTF-8/);
+    const badHeadSelfChk = runCli(GATE_CHECK, ['--repo', badHeadCfgRepo, '--branch', '--base', 'HEAD']);
+    assert.equal(badHeadSelfChk.status, 1);
+    assert.equal(badHeadSelfChk.json.gate_weakening.detected, false);
+    assert.match(badHeadSelfChk.json.config_error, /valid UTF-8/);
+
+    // 15b. Explicit --config alternate.json cannot bypass in-repo v2 .gitignore / force-tracked ephemeral checks (including .local.json & secret.local.)
+    const altV2Repo = initRepo(path.join(root, 'alt-v2-bypass-repo'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({ version: 2, ref: V2_REF, receiptPath: null, gates: [] }, null, 2),
+      'alternate.json': JSON.stringify({ version: 2, ref: V2_REF, receiptPath: null, gates: [] }, null, 2),
+    });
+    for (const edgeLocal of ['.trust-gates/.local.json', '.trust-gates/secret.local.']) {
+      fs.writeFileSync(path.join(altV2Repo, edgeLocal), '{}', 'utf8');
+      git(altV2Repo, ['add', '-f', edgeLocal]);
+      assert.equal(runCli(INSPECT_SETUP, ['--repo', altV2Repo, '--target-ref', V2_REF]).json.state, 'broken');
+      const altBypassChk = runCli(GATE_CHECK, ['--repo', altV2Repo, '--config', 'alternate.json']);
+      assert.equal(altBypassChk.status, 1, `expected --config alternate.json to catch tracked ${edgeLocal}`);
+      assert.match(altBypassChk.json.config_error, /must not be Git-tracked/);
+      git(altV2Repo, ['rm', '-f', edgeLocal]);
+    }
+
+    // 15c. Canonical rulesFile protected from --change-gates collision even under --config alternate.json
+    const altCgWs = path.join(root, 'alt-cg-rules-ws');
+    writeJson(path.join(altCgWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo',
+      receiptPath: null, rulesFile: 'policy.md', gates: [],
+    });
+    writeJson(path.join(altCgWs, 'alternate.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: null, gates: [],
+    });
+    writeJson(path.join(altCgWs, 'policy.md'), { version: 1, gates: [{ id: 'CHG:1', command: 'true' }] });
+    const altCgChk = runCli(GATE_CHECK, ['--repo', repo, '--workspace', altCgWs, '--config', 'alternate.json', '--change-gates', 'policy.md']);
+    assert.equal(altCgChk.status, 1);
+    assert.match(altCgChk.json.change_gates_error, /must not collide/);
+
+    // 15d. Partial !foo.* negation & BOM / 0xff .trust-gates/.gitignore parity between inspect-setup and gate-check
+    fs.writeFileSync(path.join(altV2Repo, '.trust-gates/.gitignore'), `${V2_GI}!foo.*\n`, 'utf8');
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', altV2Repo, '--target-ref', V2_REF]).json.state, 'broken');
+    assert.equal(runCli(GATE_CHECK, ['--repo', altV2Repo]).status, 2);
+    // BOM-prefixed valid .gitignore accepted identically by inspect-setup and gate-check
+    fs.writeFileSync(path.join(altV2Repo, '.trust-gates/.gitignore'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(V2_GI)]));
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', altV2Repo, '--target-ref', V2_REF]).json.state, 'up-to-date');
+    assert.equal(runCli(GATE_CHECK, ['--repo', altV2Repo, '--human-approved']).status, 0);
+    // 0xff byte in .gitignore comment rejected identically by inspect-setup and gate-check
+    fs.writeFileSync(path.join(altV2Repo, '.trust-gates/.gitignore'), Buffer.concat([Buffer.from(V2_GI), Buffer.from([0x23, 0x20, 0xff, 0x0a])]));
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', altV2Repo, '--target-ref', V2_REF]).json.state, 'broken');
+    assert.equal(runCli(GATE_CHECK, ['--repo', altV2Repo]).status, 2);
+    git(altV2Repo, ['checkout', '--', '.trust-gates/.gitignore']);
+
+    // 15e. Ignored untracked .trust-gates/rules.md on disk caught in --branch mode too
+    const brIgRulesRepo = initRepo(path.join(root, 'branch-ig-rules-repo'), {
+      '.gitignore': '.trust-gates/rules.md\n',
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({ version: 2, ref: V2_REF, receiptPath: null, gates: [] }, null, 2),
+    });
+    fs.writeFileSync(path.join(brIgRulesRepo, '.trust-gates/rules.md'), '# Ignored draft\n', 'utf8');
+    const brIgChk = runCli(GATE_CHECK, ['--repo', brIgRulesRepo, '--branch', '--base', 'HEAD']);
+    assert.equal(brIgChk.status, 1);
+    assert.match(brIgChk.json.rules_error, /missing or untracked/i);
+
+    // 15f. Mixed-layout overrides, legacy receipt collision/rules validation, and orphan EPERM > broken priority
+    // Valid v2 setup + corrupt legacy trust-gates.local.json -> broken
+    fs.writeFileSync(path.join(altV2Repo, 'trust-gates.local.json'), '{bad', 'utf8');
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', altV2Repo, '--target-ref', V2_REF]).json.state, 'broken');
+    fs.rmSync(path.join(altV2Repo, 'trust-gates.local.json'));
+
+    // Valid legacy trust-gates.json + trust-gates.local.json colliding receiptPath -> broken
+    const legColRepo = initRepo(path.join(root, 'leg-receipt-col-repo'), {
+      'trust-gates.json': JSON.stringify({ version: 1, receiptPath: null, gates: [] }, null, 2),
+      'trust-gates.local.json': JSON.stringify({ version: 1, receiptPath: 'trust-gates.json' }, null, 2),
+    });
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', legColRepo, '--target-ref', V2_REF]).json.state, 'broken');
+
+    // Valid legacy trust-gates.json + corrupt .trust-gates/config.local.json -> broken
+    const legMixRepo = initRepo(path.join(root, 'leg-mixed-local-repo'), {
+      'trust-gates.json': JSON.stringify({ version: 1, receiptPath: null, gates: [] }, null, 2),
+    });
+    fs.mkdirSync(path.join(legMixRepo, '.trust-gates'), { recursive: true });
+    fs.writeFileSync(path.join(legMixRepo, '.trust-gates/config.local.json'), '{bad', 'utf8');
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', legMixRepo, '--target-ref', V2_REF]).json.state, 'broken');
+
+    // External mixed-layout override (v2 config.json + corrupt trust-gates.local.json) -> broken
+    const extMixWs = path.join(root, 'ext-mix-local-ws');
+    writeJson(path.join(extMixWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: null, gates: [],
+    });
+    fs.writeFileSync(path.join(extMixWs, 'trust-gates.local.json'), '{bad', 'utf8');
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', extMixWs, '--target-ref', V2_REF]).json.state, 'broken');
+
+    // External orphan corrupt config.local.json + EPERM trust-gates.local.json -> blocked (NOT broken)
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const epermOrphWs = path.join(root, 'eperm-orph-ws');
+      fs.mkdirSync(epermOrphWs, { recursive: true });
+      fs.writeFileSync(path.join(epermOrphWs, 'config.local.json'), '{bad', 'utf8');
+      const lockedLegLocal = path.join(epermOrphWs, 'trust-gates.local.json');
+      fs.writeFileSync(lockedLegLocal, '{}', 'utf8');
+      fs.chmodSync(lockedLegLocal, 0o000);
+      try {
+        const epermRes = runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', epermOrphWs, '--target-ref', V2_REF]);
+        assert.equal(epermRes.status, 1);
+        assert.equal(epermRes.json.state, 'blocked');
+      } finally {
+        fs.chmodSync(lockedLegLocal, 0o600);
+      }
+    }
+
+    // 16. Round 6 closing regressions: untouched invalid config -> exit 1 (not exit 2), raw-byte non-UTF-8 change detection,
+    //     postflight exit-2 preservation with simultaneous receipt/change-gates mutation, escaped/case-folded .gitignore & tracked ephemeral,
+    //     and linked-worktree external --change-gates runtime/ routing.
+    // 16a. Untouched byte-identical invalid configs exit 1 (config_error, gate_weakening: false) instead of false exit 2
+    const untouchedWsLeg = initRepo(path.join(root, 'untouched-ws-leg'), {
+      'trust-gates.json': JSON.stringify({
+        version: 1, receiptPath: ' legacy.json ',
+        gates: [{ id: 'L0:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    const untouchedLegChk = runCli(GATE_CHECK, ['--repo', untouchedWsLeg]);
+    assert.equal(untouchedLegChk.status, 1);
+    assert.equal(untouchedLegChk.json.gate_weakening.detected, false);
+    assert.match(untouchedLegChk.json.config_error, /receiptPath/i);
+
+    const untouchedBadRef = initRepo(path.join(root, 'untouched-bad-ref'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: 'main', receiptPath: null,
+        gates: [{ id: 'L0:keep', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    const untouchedRefChk = runCli(GATE_CHECK, ['--repo', untouchedBadRef]);
+    assert.equal(untouchedRefChk.status, 1);
+    assert.equal(untouchedRefChk.json.gate_weakening.detected, false);
+    assert.match(untouchedRefChk.json.config_error, /immutable/i);
+
+    // Mutating non-UTF-8 byte (0xff -> 0xfe) in committed canonical config under external mode is NOT treated as byte-identical
+    const mutNonUtfRepo = initRepo(path.join(root, 'mut-nonutf-repo'));
+    git(mutNonUtfRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/r3-ext-target.git']);
+    fs.writeFileSync(
+      path.join(mutNonUtfRepo, 'trust-gates.json'),
+      Buffer.concat([
+        Buffer.from('{"version":1,"receiptPath":"rec-'), Buffer.from([0xff]),
+        Buffer.from('.json","gates":[{"id":"L0:ok","command":"true"}]}'),
+      ])
+    );
+    git(mutNonUtfRepo, ['add', 'trust-gates.json']);
+    git(mutNonUtfRepo, ['commit', '-m', 'commit 0xff']);
+    // Untouched 0xff passes under external mode (unchanged raw bytes)
+    assert.equal(runCli(GATE_CHECK, ['--repo', mutNonUtfRepo, '--workspace', extOkWs]).status, 0);
+    // Changing 0xff -> 0xfe mutates raw bytes (same lossy U+FFFD string!) -> caught as exit 2
+    fs.writeFileSync(
+      path.join(mutNonUtfRepo, 'trust-gates.json'),
+      Buffer.concat([
+        Buffer.from('{"version":1,"receiptPath":"rec-'), Buffer.from([0xfe]),
+        Buffer.from('.json","gates":[{"id":"L0:ok","command":"true"}]}'),
+      ])
+    );
+    const mutByteChk = runCli(GATE_CHECK, ['--repo', mutNonUtfRepo, '--workspace', extOkWs]);
+    assert.equal(mutByteChk.status, 2);
+    assert.equal(mutByteChk.json.gate_weakening.detected, true);
+
+    // 16b. Postflight self-weakening + simultaneous receiptPath & --change-gates mutation STILL exits 2 with untouched prior receipt
+    const comboWeakWs = path.join(root, 'combo-weak-ws');
+    const comboCfgPath = path.join(comboWeakWs, 'config.json');
+    const comboRecPath = path.join(comboWeakWs, 'runtime/r.json');
+    const comboCgPath = path.join(comboWeakWs, 'cg.json');
+    writeJson(comboCfgPath, {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/r3-demo', receiptPath: 'runtime/r.json',
+      gates: [{
+        id: 'L0:combo-weak',
+        command: `node -e 'const fs=require("node:fs");const c=JSON.parse(fs.readFileSync(${JSON.stringify(comboCfgPath)},"utf8"));c.gates=[];c.receiptPath="runtime/other.json";fs.writeFileSync(${JSON.stringify(comboCfgPath)},JSON.stringify(c));fs.writeFileSync(${JSON.stringify(comboCgPath)},"{bad")'`,
+        budgetMs: 5000,
+      }],
+    });
+    writeJson(path.join(comboWeakWs, 'baseline.json'), JSON.parse(fs.readFileSync(comboCfgPath, 'utf8')));
+    writeJson(comboCgPath, { version: 1, gates: [{ id: 'CHG:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }] });
+    fs.mkdirSync(path.dirname(comboRecPath), { recursive: true });
+    fs.writeFileSync(comboRecPath, '{"prior":"combo-keep"}\n', 'utf8');
+    const comboRun = runCli(RUN_GATES, ['--repo', repo, '--workspace', comboWeakWs, '--change-gates', comboCgPath, '--quiet']);
+    assert.equal(comboRun.status, 2, 'simultaneous receiptPath + change-gates mutation must NOT clobber exit 2');
+    assert.equal(comboRun.json.gate_weakening.detected, true);
+    assert.equal(fs.readFileSync(comboRecPath, 'utf8'), '{"prior":"combo-keep"}\n');
+
+    // 16c. Backslash-escaped and case-folded .gitignore negations & case-folded force-tracked ephemeral files rejected
+    for (const bypassNeg of ['!secret\\.local\\.json\n', '!secret.LOCAL.json\n', '!RUNTIME/a.json\n']) {
+      fs.writeFileSync(path.join(altV2Repo, '.trust-gates/.gitignore'), `${V2_GI}${bypassNeg}`, 'utf8');
+      assert.equal(runCli(INSPECT_SETUP, ['--repo', altV2Repo, '--target-ref', V2_REF]).json.state, 'broken', `inspect-setup must reject ${bypassNeg.trim()}`);
+      assert.equal(runCli(GATE_CHECK, ['--repo', altV2Repo]).status, 2, `gate-check must reject ${bypassNeg.trim()}`);
+    }
+    git(altV2Repo, ['checkout', '--', '.trust-gates/.gitignore']);
+    fs.writeFileSync(path.join(altV2Repo, '.trust-gates/secret.LOCAL.json'), '{}', 'utf8');
+    git(altV2Repo, ['add', '-f', '.trust-gates/secret.LOCAL.json']);
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', altV2Repo, '--target-ref', V2_REF]).json.state, 'broken');
+    assert.equal(runCli(GATE_CHECK, ['--repo', altV2Repo]).status, 1);
+    git(altV2Repo, ['rm', '-f', '.trust-gates/secret.LOCAL.json']);
+
+    // 16d. External linked-worktree relative --change-gates runtime/cg.json resolves into worktree runtimeDir
+    writeJson(path.join(wt3Info.externalDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/wt3', receiptPath: 'runtime/wt-cg-rec.json', gates: [],
+    });
+    writeJson(path.join(wt3Info.runtimeDir, 'wt-cg.json'), {
+      version: 1, gates: [{ id: 'CHG:wt', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const wtCgRun = runCli(RUN_GATES, ['--repo', wt3Linked, '--external', '--change-gates', 'runtime/wt-cg.json', '--quiet'], { env: wt3Env });
+    assert.equal(wtCgRun.status, 0, wtCgRun.stderr);
+    assert.equal(wtCgRun.json.overall_status, 'passed');
+    assert.equal(wtCgRun.json.change_gates[0].id, 'CHG:wt');
+
+    // 16e. Untouched byte-identical invalid committed .trust-gates/.gitignore gives exit 1 (config_error, gate_weakening: false)
+    const untouchedBadGi = initRepo(path.join(root, 'untouched-bad-gi'), {
+      '.trust-gates/.gitignore': `${V2_GI}!foo.*\n`,
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+    });
+    const badGiChk = runCli(GATE_CHECK, ['--repo', untouchedBadGi]);
+    assert.equal(badGiChk.status, 1);
+    assert.equal(badGiChk.json.gate_weakening.detected, false);
+    assert.match(badGiChk.json.config_error, /negating|effectively ignore/i);
   });
 });

@@ -7,8 +7,8 @@
   "plugins": [
     {
       "name": "trust-gates",
-      "description": "Deterministic L0/L1 verification, monotonic ratchets, fault-injection hardening, reverse ablation pruning, and tree-bound receipts.",
-      "version": "0.1.0",
+      "description": "Unified .trust-gates/ and external zero-footprint deterministic verification gates, zero-copy runner scripts, project-local rules.md/rulesFile, monotonic ratchets, fault-injection hardening, ablation pruning, and tree-bound receipts.",
+      "version": "2.0.0",
       "source": "./"
     }
   ]

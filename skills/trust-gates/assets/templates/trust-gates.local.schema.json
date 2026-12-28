@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Trust Gates Local / Global Override Configuration",
+  "description": "Gitignored local override (.trust-gates/config.local.json) or user global override ($XDG_CONFIG_HOME/trust-gates/config.json); non-policy keys only.",
+  "type": "object",
+  "additionalProperties": false,
+  "$defs": {
+    "receiptPathValue": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "pattern": "^[^\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029](?:[^\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029]*[^\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029])?$",
+          "not": {
+            "anyOf": [
+              { "pattern": "^~(?:[\\\\/]+)?$" },
+              { "pattern": "[\\\\/]$" },
+              { "pattern": "(?:^|[\\\\/])\\.{1,2}$" }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "pattern": "^[^\\s\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029]+$"
+    },
+    "version": {
+      "type": "integer",
+      "enum": [1, 2]
+    },
+    "receiptPath": {
+      "description": "Non-policy override for receipt output path (explicit null clears back to stdout-only).",
+      "$ref": "#/$defs/receiptPathValue"
+    }
+  }
+}
