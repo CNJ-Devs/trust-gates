@@ -27,7 +27,7 @@ Both storage modes operate over one logical **active state root (`<state-root>`)
 Runner scripts live exclusively in `skills/trust-gates/scripts/` (`inspect-setup.mjs`, `gate-check.mjs`, `run-gates.mjs`) and are exposed as zero-dependency `bin` entrypoints (`trust-gates-inspect`, `trust-gates-check`, `trust-gates-run`) — never copy `gate-check.mjs` or `run-gates.mjs` into an adopting repository's `scripts/` directory:
 
 - **Local runs**: Execute `node <trust-gates-skill-dir>/scripts/run-gates.mjs --repo .` (and `--external` / `--workspace <dir>` in external mode).
-- **CI runs**: Either execute the repository's native verification commands directly in CI, or invoke `trust-gates` at the exact immutable `ref` pinned in `.trust-gates/config.json` (e.g., checking out `CNJ-Devs/trust-gates` at `<ref>` in CI or running `npx --yes --package=github:CNJ-Devs/trust-gates#<ref> -- trust-gates-run --repo .`).
+- **CI runs**: Either execute the repository's native verification commands directly in CI, or invoke `trust-gates` at the exact immutable `ref` pinned in `.trust-gates/config.json` (e.g., checking out `CNJ-Devs/trust-gates` at `<ref>` in CI or running `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/<ref>.tar.gz -- trust-gates-run --repo .`; avoid the `github:<owner>/<repo>#<ref>` specifier, which fails under npm 10's `libnpmexec` `GitFetcher`).
 
 ## 3. Setup Lifecycle (`inspect-setup.mjs`)
 
