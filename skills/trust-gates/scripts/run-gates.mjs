@@ -124,13 +124,19 @@ function finalizeReceipt(receiptPath, resolvedDir, fields, streamLogs = false, {
   return receipt;
 }
 
-function executeGateList(declaredList, { realRepoDir, streamLogsToStderr, trackOverBudget = true, labelPrefix = '' }) {
+function executeGateList(declaredList, { realRepoDir, streamLogsToStderr, trackOverBudget = true, labelPrefix = '', env = process.env }) {
   const emitErr = msg => streamLogsToStderr && process.stderr.write(`${msg}\n`);
+  const useGhGroups = Boolean(streamLogsToStderr && env?.GITHUB_ACTIONS === 'true');
   const [results, overBudget] = [[], []];
   let failed = false;
   for (let i = 0; i < declaredList.length; i += 1) {
     const gate = declaredList[i];
-    emitErr(`\n=== [trust-gates] Running ${labelPrefix}${gate.id}: ${gate.command} ===`);
+    const safeTitle = `${labelPrefix}${gate.id}: ${gate.command}`.replace(/[\r\n]+/g, ' ');
+    if (useGhGroups) {
+      emitErr(`::group::[trust-gates] ${safeTitle}`);
+    } else {
+      emitErr(`\n=== [trust-gates] Running ${labelPrefix}${gate.id}: ${gate.command} ===`);
+    }
     const t0 = Date.now();
     // Configured gates can use shell pipelines and command chains.
     const proc = spawnSync(gate.command, {
@@ -139,10 +145,28 @@ function executeGateList(declaredList, { realRepoDir, streamLogsToStderr, trackO
     const duration_ms = Date.now() - t0;
     // Forward both child streams to stderr to keep stdout a single JSON receipt.
     if (streamLogsToStderr) {
-      if (proc.stdout) process.stderr.write(proc.stdout);
-      if (proc.stderr) process.stderr.write(proc.stderr);
-      if (proc.error) emitErr(`[trust-gates] Gate "${labelPrefix}${gate.id}" spawn error: ${proc.error.message}`);
-      if (proc.signal) emitErr(`[trust-gates] Gate "${labelPrefix}${gate.id}" terminated by signal: ${proc.signal}`);
+      let endedWithNewline = true;
+      const writeChunk = (chunk) => {
+        if (!chunk) return;
+        process.stderr.write(chunk);
+        endedWithNewline = chunk.endsWith('\n');
+      };
+      writeChunk(proc.stdout);
+      writeChunk(proc.stderr);
+      if (proc.error) {
+        if (!endedWithNewline) process.stderr.write('\n');
+        emitErr(`[trust-gates] Gate "${labelPrefix}${gate.id}" spawn error: ${proc.error.message}`);
+        endedWithNewline = true;
+      }
+      if (proc.signal) {
+        if (!endedWithNewline) process.stderr.write('\n');
+        emitErr(`[trust-gates] Gate "${labelPrefix}${gate.id}" terminated by signal: ${proc.signal}`);
+        endedWithNewline = true;
+      }
+      if (useGhGroups) {
+        if (!endedWithNewline) process.stderr.write('\n');
+        emitErr('::endgroup::');
+      }
     }
 
     const rawOk = !proc.error && !proc.signal && proc.status === 0;
@@ -467,7 +491,7 @@ export function runTrustGates({
 
   let [gates, overBudgetGates] = [[], []];
   if (!failed && declared.length > 0) {
-    const baseRun = executeGateList(declared, { realRepoDir, streamLogsToStderr, trackOverBudget: true });
+    const baseRun = executeGateList(declared, { realRepoDir, streamLogsToStderr, trackOverBudget: true, env });
     gates = baseRun.results;
     overBudgetGates = baseRun.overBudget;
     if (baseRun.failed) failed = true;
@@ -477,7 +501,7 @@ export function runTrustGates({
   if (changeGates !== null) {
     if (!failed) {
       const cgRun = executeGateList(changeGates.cfg.gates, {
-        realRepoDir, streamLogsToStderr, trackOverBudget: false, labelPrefix: '[change] ',
+        realRepoDir, streamLogsToStderr, trackOverBudget: false, labelPrefix: '[change] ', env,
       });
       changeGateResults = cgRun.results;
       if (cgRun.failed) failed = true;

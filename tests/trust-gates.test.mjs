@@ -3310,4 +3310,42 @@ describe('OFIDD-aligned .trust-gates/ v2 state root, inspect-setup, and legacy m
       }
     }
   });
+
+  it('wraps per-gate stderr logs in GitHub Actions ::group::/::endgroup:: markers only when GITHUB_ACTIONS=true and not --quiet', () => {
+    const root = makeTempDir('tg-gh-groups-');
+    const V2_REF = 'a'.repeat(40);
+    const repo = initRepo(path.join(root, 'repo'), {
+      '.trust-gates/.gitignore': '*.local.*\nruntime/\n',
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2,
+        ref: V2_REF,
+        receiptPath: null,
+        gates: [
+          { id: 'L0:no-newline', command: 'node -e "process.stdout.write(\'hello-no-nl\')"', budgetMs: 5000 },
+          { id: 'L1:ok', command: 'node -e "console.log(\'second-gate-ok\')"', budgetMs: 5000 },
+        ],
+      }, null, 2),
+    });
+
+    // Under GITHUB_ACTIONS=true (default streaming), stderr wraps each gate cleanly and stdout stays pure JSON
+    const ghRun = runCli(RUN_GATES, ['--repo', repo], { env: { GITHUB_ACTIONS: 'true' } });
+    assert.equal(ghRun.status, 0, ghRun.stderr);
+    assert.equal(ghRun.json.overall_status, 'passed');
+    assert.match(ghRun.stderr, /^::group::\[trust-gates\] L0:no-newline:/m);
+    assert.match(ghRun.stderr, /hello-no-nl\n::endgroup::\n/);
+    assert.match(ghRun.stderr, /^::group::\[trust-gates\] L1:ok:/m);
+    assert.match(ghRun.stderr, /second-gate-ok\n::endgroup::\n/);
+    assert.ok(!ghRun.stdout.includes('::group::'), 'stdout must remain a clean JSON receipt');
+
+    // Under --quiet, no group markers are emitted even when GITHUB_ACTIONS=true
+    const quietRun = runCli(RUN_GATES, ['--repo', repo, '--quiet'], { env: { GITHUB_ACTIONS: 'true' } });
+    assert.equal(quietRun.status, 0, quietRun.stderr);
+    assert.equal(quietRun.stderr, '');
+
+    // Outside GitHub Actions (GITHUB_ACTIONS unset), standard banner is emitted without ::group::
+    const localRun = runCli(RUN_GATES, ['--repo', repo], { env: { GITHUB_ACTIONS: '' } });
+    assert.equal(localRun.status, 0, localRun.stderr);
+    assert.ok(!localRun.stderr.includes('::group::'));
+    assert.match(localRun.stderr, /=== \[trust-gates\] Running L0:no-newline:/);
+  });
 });
