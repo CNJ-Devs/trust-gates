@@ -238,31 +238,102 @@ export function inspectSetup({
   let hasExtLegacyBaseline = false;
   let hasExtLocal = false;
   let hasExtLegacyLocal = false;
-  try {
-    extPaths = resolveExternalPaths({
-      repoId: identity.repoId,
+  let hasExtBinding = false;
+  let ambiguousBoundRepoIds = [];
+
+  const probeExternalCandidate = (candRepoId, explicitDir = undefined) => {
+    const paths = resolveExternalPaths({
+      repoId: candRepoId,
       worktreePath: identity.worktreePath,
       isLinkedWorktree: identity.isLinkedWorktree,
-      externalDir: rawExtDir,
+      externalDir: explicitDir,
       env,
     });
-    extSafety = inspectExternalDirSafety(extPaths.externalDir, realRepoDir, env);
-    if (!extSafety.sandboxBlocked) {
+    let dirSt = null;
+    let lstatErr = null;
+    try {
+      dirSt = fs.lstatSync(paths.externalDir);
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+        lstatErr = err;
+      }
+    }
+    if (lstatErr && isAccessDenied(lstatErr)) {
+      return {
+        repoId: candRepoId,
+        extPaths: paths,
+        extSafety: { safe: false, sandboxBlocked: true, reason: lstatErr instanceof Error ? lstatErr.message : String(lstatErr) },
+        hasExtV2: false, hasExtLegacy: false, hasExtBaseline: false,
+        hasExtLegacyBaseline: false, hasExtLocal: false, hasExtLegacyLocal: false,
+        bindingPresent: false,
+      };
+    }
+    const safety = inspectExternalDirSafety(paths.externalDir, realRepoDir, env);
+    if (lstatErr && !safety.sandboxBlocked && safety.safe) {
+      safety.safe = false;
+      safety.reason = lstatErr instanceof Error ? lstatErr.message : String(lstatErr);
+    }
+    let v2 = false;
+    let legacy = false;
+    let baseline = false;
+    let legacyBaseline = false;
+    let local = false;
+    let legacyLocal = false;
+    const nonDirOrSymlink = Boolean(dirSt && (dirSt.isSymbolicLink() || !dirSt.isDirectory()));
+    if (!safety.sandboxBlocked && !nonDirOrSymlink && dirSt && dirSt.isDirectory()) {
       try {
-        hasExtV2 = existsOrSymlinkStrict(extPaths.configPath);
-        hasExtLegacy = existsOrSymlinkStrict(extPaths.legacyConfigPath);
-        hasExtBaseline = existsOrSymlinkStrict(extPaths.baselinePath);
-        hasExtLegacyBaseline = existsOrSymlinkStrict(extPaths.legacyBaselinePath);
-        hasExtLocal = existsOrSymlinkStrict(deriveLocalConfigPath(extPaths.configPath));
-        hasExtLegacyLocal = existsOrSymlinkStrict(deriveLocalConfigPath(extPaths.legacyConfigPath));
+        v2 = existsOrSymlinkStrict(paths.configPath);
+        legacy = existsOrSymlinkStrict(paths.legacyConfigPath);
+        baseline = existsOrSymlinkStrict(paths.baselinePath);
+        legacyBaseline = existsOrSymlinkStrict(paths.legacyBaselinePath);
+        local = existsOrSymlinkStrict(deriveLocalConfigPath(paths.configPath));
+        legacyLocal = existsOrSymlinkStrict(deriveLocalConfigPath(paths.legacyConfigPath));
       } catch (err) {
         if (isAccessDenied(err)) {
-          extSafety.safe = false;
-          extSafety.sandboxBlocked = true;
-          extSafety.reason = err instanceof Error ? err.message : String(err);
+          safety.safe = false;
+          safety.sandboxBlocked = true;
+          safety.reason = err instanceof Error ? err.message : String(err);
         }
       }
     }
+    const bindingPresent = nonDirOrSymlink || v2 || legacy || baseline || legacyBaseline || local || legacyLocal;
+    return {
+      repoId: candRepoId, extPaths: paths, extSafety: safety,
+      hasExtV2: v2, hasExtLegacy: legacy, hasExtBaseline: baseline,
+      hasExtLegacyBaseline: legacyBaseline, hasExtLocal: local, hasExtLegacyLocal: legacyLocal,
+      bindingPresent,
+    };
+  };
+
+  try {
+    let selected;
+    if (rawExtDir === undefined && !remote && identity.remoteAmbiguous) {
+      const candidates = identity.candidateRepoIds.map(candRepoId => probeExternalCandidate(candRepoId));
+      const blockedCand = candidates.find(c => c.extSafety.sandboxBlocked);
+      const boundCands = candidates.filter(c => c.bindingPresent);
+      if (blockedCand) {
+        selected = blockedCand;
+      } else if (boundCands.length === 1) {
+        selected = boundCands[0];
+        identity = { ...identity, repoId: selected.repoId };
+      } else {
+        if (boundCands.length > 1) {
+          ambiguousBoundRepoIds = boundCands.map(c => c.repoId);
+        }
+        selected = candidates.find(c => c.repoId === identity.repoId) ?? boundCands[0] ?? candidates[0];
+      }
+    } else {
+      selected = probeExternalCandidate(identity.repoId, rawExtDir);
+    }
+    extPaths = selected.extPaths;
+    extSafety = selected.extSafety;
+    hasExtV2 = selected.hasExtV2;
+    hasExtLegacy = selected.hasExtLegacy;
+    hasExtBaseline = selected.hasExtBaseline;
+    hasExtLegacyBaseline = selected.hasExtLegacyBaseline;
+    hasExtLocal = selected.hasExtLocal;
+    hasExtLegacyLocal = selected.hasExtLegacyLocal;
+    hasExtBinding = selected.bindingPresent;
   } catch (err) {
     if (!inRepoSelected) {
       return {
@@ -277,14 +348,17 @@ export function inspectSetup({
     extSafety = { safe: false, sandboxBlocked: false, reason: err instanceof Error ? err.message : String(err) };
   }
 
-  const extBindingPresent = hasExtV2 || hasExtLegacy || hasExtBaseline || hasExtLegacyBaseline || hasExtLocal || hasExtLegacyLocal;
+  const extBindingPresent = ambiguousBoundRepoIds.length > 1 || hasExtBinding;
+  const expectedRepoId = (rawExtDir !== undefined && !remote && identity.remoteAmbiguous)
+    ? identity.candidateRepoIds
+    : identity.repoId;
   const extLayout = hasExtV2 && hasExtLegacy ? 'dual'
     : (hasExtV2 ? 'v2'
       : (hasExtLegacy ? 'legacy'
         : (hasExtBaseline ? 'v2'
           : (hasExtLegacyBaseline ? 'legacy' : 'none'))));
 
-  // Dynamic mode resolution matching OFIDD: explicit flags override, otherwise tracked in-repo wins over external.
+  // Dynamic mode resolution: explicit flags override, otherwise tracked in-repo wins over external.
   let activeMode = 'in-repo';
   if (explicitExternal) activeMode = 'external';
   else if (inRepo) activeMode = 'in-repo';
@@ -334,6 +408,16 @@ export function inspectSetup({
         externalBindingDormant: false, legacyArtifacts: [], footprintLeaks, external: externalSummary,
       };
     }
+    if (ambiguousBoundRepoIds.length > 1) {
+      return {
+        schema: 'trust-gates/setup-inspect/v2', activeMode, state: 'broken', intact: false,
+        reasons: [
+          `ambiguous_remote: multiple existing external workspace bindings found (${ambiguousBoundRepoIds.join(', ')}); pass --remote <name> or --workspace <dir>`,
+        ],
+        recordedRef: null, targetRef: targetRef ?? null, layout: extLayout,
+        externalBindingDormant: false, legacyArtifacts: [], footprintLeaks, external: externalSummary,
+      };
+    }
     const blockedResult = (err) => ({
       schema: 'trust-gates/setup-inspect/v2', activeMode, state: 'blocked', intact: false,
       reasons: [err instanceof Error ? err.message : String(err)],
@@ -345,7 +429,7 @@ export function inspectSetup({
       if (hasExtBaseline) {
         try {
           loadConfigFileStrict(extPaths.baselinePath, extPaths.baselinePath, {
-            required: true, externalMode: true, expectedRepoId: identity.repoId, expectedVersion: 2, rethrowAccessDenied: true,
+            required: true, externalMode: true, expectedRepoId, expectedVersion: 2, rethrowAccessDenied: true,
           });
         } catch (err) {
           if (isAccessDenied(err)) return blockedResult(err);
@@ -423,7 +507,7 @@ export function inspectSetup({
       }
       return {
         schema: 'trust-gates/setup-inspect/v2', activeMode, state: 'uninitialized', intact: false,
-        reasons: identity.remoteAmbiguous ? ['Multiple distinct remotes detected; confirm canonical --remote'] : [],
+        reasons: identity.remoteAmbiguous ? ['Multiple distinct remotes detected; confirm canonical --remote or --workspace'] : [],
         recordedRef: null, targetRef: targetRef ?? null, layout: 'none',
         externalBindingDormant: false, legacyArtifacts: [], footprintLeaks, external: externalSummary,
       };
@@ -456,7 +540,7 @@ export function inspectSetup({
     let cfg = null;
     try {
       cfg = loadConfigFileStrict(extCtx.absConfig, extCtx.displayConfig, {
-        required: true, externalMode: true, expectedRepoId: identity.repoId,
+        required: true, externalMode: true, expectedRepoId,
         expectedVersion: extLayout === 'v2' ? 2 : 1,
         rethrowAccessDenied: true,
       });
@@ -469,7 +553,7 @@ export function inspectSetup({
     if (hasExtBaseline) {
       try {
         loadConfigFileStrict(extPaths.baselinePath, extPaths.baselinePath, {
-          required: true, externalMode: true, expectedRepoId: identity.repoId, expectedVersion: 2, rethrowAccessDenied: true,
+          required: true, externalMode: true, expectedRepoId, expectedVersion: 2, rethrowAccessDenied: true,
         });
       } catch (err) {
         if (isAccessDenied(err)) return blockedResult(err);

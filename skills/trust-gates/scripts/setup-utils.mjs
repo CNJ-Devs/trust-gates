@@ -547,11 +547,11 @@ function makeSlug(text, maxLen = 40, fallback = 'repo') {
   return slug || fallback;
 }
 
-// Canonical repoId normalization matching OFIDD so external state-root keys stay consistent across companion skills.
+// Canonical repoId normalization so external state-root keys stay consistent across companion skills.
 export function normalizeRepoId(rawUrl) {
-  if (typeof rawUrl !== 'string') return null;
+  if (typeof rawUrl !== 'string' || CONTROL_CHAR_RE.test(rawUrl)) return null;
   const trimmed = rawUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  if (!trimmed) return null;
 
   if (trimmed.startsWith('local:')) {
     const localBody = trimmed.slice('local:'.length);
@@ -596,7 +596,7 @@ export function normalizeRepoId(rawUrl) {
     hostPart = parsed.port && !defaultPort ? `${hostLower}:${parsed.port}` : hostLower;
     repoPath = parsed.pathname;
   } else {
-    if (trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)) return null;
+    if (trimmed.startsWith('/') || /^[A-Za-z]:/.test(trimmed)) return null;
     const hostPortMatch = trimmed.match(/^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?:[0-9]+)\/([^\\]+)$/);
     if (hostPortMatch) {
       hostPart = hostPortMatch[1].toLowerCase();
@@ -628,6 +628,7 @@ export function normalizeRepoId(rawUrl) {
     !hostPart ||
     hostPart === 'local' ||
     hostPart.startsWith('local:') ||
+    /^[a-z]:/.test(hostPart) ||
     !/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?::[0-9]+)?$/.test(hostPart) ||
     segments.length < 2 ||
     segments.some(s => !s || s === '.' || s === '..' || !/^[a-z0-9._+-]+$/.test(s))

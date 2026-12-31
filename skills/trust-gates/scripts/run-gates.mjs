@@ -305,7 +305,7 @@ export function runTrustGates({
     ? null
     : resolveActiveInRepoConfig(realRepoDir, repoPrefix, mode, configPath);
   const activeConfigPath = extCtx.externalMode ? configPath : inRepoRes.configPath;
-  const expectedRepoId = extCtx.identity?.repoId ?? null;
+  const expectedRepoId = extCtx.expectedRepoId ?? extCtx.identity?.repoId ?? null;
   const displayConfig = extCtx.externalMode ? extCtx.displayConfig : activeConfigPath;
   const activeLayout = extCtx.externalMode ? extCtx.layout : inRepoRes.layout;
   const expectedVersion = activeLayout === 'v2' ? 2 : (activeLayout === 'legacy' ? 1 : null);
@@ -565,7 +565,7 @@ export function runTrustGates({
       const postDisplay = postExtCtx.externalMode ? postExtCtx.displayConfig : postActiveConfigPath;
       const postCfg = postExtCtx.externalMode
         ? loadConfigFileStrict(postExtCtx.absConfig, postDisplay, {
-          externalMode: true, expectedRepoId: postExtCtx.identity?.repoId ?? expectedRepoId, expectedVersion: postExpectedVersion,
+          externalMode: true, expectedRepoId: postExtCtx.expectedRepoId ?? postExtCtx.identity?.repoId ?? expectedRepoId, expectedVersion: postExpectedVersion,
         })
         : loadRepoConfig(realRepoDir, postActiveConfigPath, mode === 'branch' ? 'HEAD' : null, repoPrefix, {
           expectedVersion: postExpectedVersion,

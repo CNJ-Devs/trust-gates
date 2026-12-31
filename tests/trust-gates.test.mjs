@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildSanitizedGitEnv, detectRepoIdentity, isGitPermissionFailure, isImmutableRef, normalizeRepoId } from '../skills/trust-gates/scripts/setup-utils.mjs';
+import { buildSanitizedGitEnv, deriveRepoKey, detectRepoIdentity, isGitPermissionFailure, isImmutableRef, normalizeRepoId } from '../skills/trust-gates/scripts/setup-utils.mjs';
+import { evaluateMonotonicRatchet } from '../skills/trust-gates/scripts/gate-check.mjs';
 import { inspectSetup } from '../skills/trust-gates/scripts/inspect-setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1974,7 +1975,7 @@ describe('OFIDD-aligned .trust-gates/ v2 state root, inspect-setup, and legacy m
     assert.equal(normalizeRepoId('git.company:2222/team'), null);
     assert.equal(normalizeRepoId('github.com/onlyone'), null);
     assert.equal(normalizeRepoId('git.company:2222/team/repo'), 'git.company:2222/team/repo');
-    assert.equal(normalizeRepoId('a:80/org/repo'), 'a:80/org/repo');
+    assert.equal(normalizeRepoId('a:80/org/repo'), null);
     assert.equal(normalizeRepoId('C:\\repos\\app'), null);
   });
 
@@ -3347,5 +3348,409 @@ describe('OFIDD-aligned .trust-gates/ v2 state root, inspect-setup, and legacy m
     assert.equal(localRun.status, 0, localRun.stderr);
     assert.ok(!localRun.stderr.includes('::group::'));
     assert.match(localRun.stderr, /=== \[trust-gates\] Running L0:no-newline:/);
+  });
+
+  it('conforms to all shared canonical repoId & repoKey vectors and external schema regexes (D4)', () => {
+    const vectorsPath = path.join(REPO_ROOT, 'tests/fixtures/repo-id-vectors.json');
+    const vectors = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
+    assert.equal(vectors.valid.length, 17);
+    assert.equal(vectors.invalid.length, 28);
+
+    const extSchemaPath = path.join(REPO_ROOT, 'skills/trust-gates/assets/templates/trust-gates.external.schema.json');
+    const extSchema = JSON.parse(fs.readFileSync(extSchemaPath, 'utf8'));
+    const repoIdDef = extSchema.$defs.repoId;
+    const matchesSchemaRepoId = (val) => {
+      if (typeof val !== 'string') return false;
+      return repoIdDef.anyOf.some((branch) => {
+        if (!new RegExp(branch.pattern).test(val)) return false;
+        if (branch.not?.anyOf?.some(rule => new RegExp(rule.pattern).test(val))) return false;
+        return true;
+      });
+    };
+
+    for (const entry of vectors.valid) {
+      const normalized = normalizeRepoId(entry.input);
+      assert.equal(normalized, entry.expected, `valid input failed: ${JSON.stringify(entry.input)}`);
+      assert.equal(normalizeRepoId(entry.expected), entry.expected, `expected repoId not idempotent: ${entry.expected}`);
+      assert.equal(deriveRepoKey(normalized), entry.expectedRepoKey, `repoKey mismatch for ${entry.expected}`);
+      assert.equal(matchesSchemaRepoId(entry.expected), true, `external schema rejected canonical repoId: ${entry.expected}`);
+    }
+
+    for (const invalidInput of vectors.invalid) {
+      assert.equal(normalizeRepoId(invalidInput), null, `invalid input unexpectedly accepted: ${JSON.stringify(invalidInput)}`);
+      assert.equal(matchesSchemaRepoId(invalidInput), false, `external schema accepted invalid repoId: ${JSON.stringify(invalidInput)}`);
+    }
+
+    // Additional edge-case parity: URL-scheme single-letter host:port, default-port single-letter host, local* hosts, IPv6, root Windows drive
+    for (const rejectedUrl of [
+      'https://a:8080/org/repo.git',
+      'ssh://git@a:2222/org/repo.git',
+      'https://C:8443/org/repo.git',
+      'https://[::1]:8443/org/repo.git',
+      'local:C:/',
+    ]) {
+      assert.equal(normalizeRepoId(rejectedUrl), null, `expected null for ${rejectedUrl}`);
+      assert.equal(matchesSchemaRepoId(rejectedUrl), false, `expected schema rejection for ${rejectedUrl}`);
+    }
+    for (const [input, expected] of [
+      ['https://a/org/repo.git', 'a/org/repo'],
+      ['https://a:443/org/repo.git', 'a/org/repo'],
+      ['localhost/org/repo', 'localhost/org/repo'],
+      ['localhost:3000/org/repo', 'localhost:3000/org/repo'],
+      ['local.example.com/org/repo', 'local.example.com/org/repo'],
+    ]) {
+      assert.equal(normalizeRepoId(input), expected, `unexpected normalization for ${input}`);
+      assert.equal(normalizeRepoId(expected), expected, `expected idempotency for ${expected}`);
+      assert.equal(matchesSchemaRepoId(expected), true, `expected schema acceptance for ${expected}`);
+    }
+  });
+
+  it('fails closed on ambiguous multi-remote external execution while supporting single-binding disambiguation (X6)', () => {
+    const root = makeTempDir('tg-multi-remote-');
+    const repo = initRepo(path.join(root, 'multi-repo'), { 'README.md': '# multi\n' });
+    git(repo, ['remote', 'add', 'origin', 'https://github.com/fork-user/multi-demo.git']);
+    git(repo, ['remote', 'add', 'upstream', 'https://github.com/canonical-org/multi-demo.git']);
+    const tgHome = path.join(root, 'tg-home');
+    const env = { TRUST_GATES_HOME: tgHome, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' };
+
+    const originRepoId = 'github.com/fork-user/multi-demo';
+    const upstreamRepoId = 'github.com/canonical-org/multi-demo';
+    const originExtDir = path.join(tgHome, 'projects', deriveRepoKey(originRepoId));
+    const upstreamExtDir = path.join(tgHome, 'projects', deriveRepoKey(upstreamRepoId));
+
+    // 1. Zero existing bindings: execution fails closed; inspect-setup reports uninitialized + remoteAmbiguous
+    const gcZero = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env });
+    assert.equal(gcZero.status, 1);
+    assert.match(gcZero.json.error, /ambiguous_remote/i);
+    assert.match(gcZero.json.error, /--remote.*--workspace/i);
+
+    const runZero = runCli(RUN_GATES, ['--repo', repo, '--external', '--quiet'], { env });
+    assert.equal(runZero.status, 1);
+    assert.equal(runZero.json.overall_status, 'failed');
+    assert.match(runZero.json.error, /ambiguous_remote/i);
+
+    const inspZeroExt = runCli(INSPECT_SETUP, ['--repo', repo, '--external', '--target-ref', V2_REF], { env });
+    assert.equal(inspZeroExt.status, 0, inspZeroExt.stderr);
+    assert.equal(inspZeroExt.json.state, 'uninitialized');
+    assert.equal(inspZeroExt.json.external.remoteAmbiguous, true);
+    assert.deepEqual(new Set(inspZeroExt.json.external.candidateRepoIds), new Set([originRepoId, upstreamRepoId]));
+
+    // 2. Single existing binding on origin: keeps existing origin-keyed workspaces working seamlessly
+    writeJson(path.join(originExtDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: originRepoId, receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const inspOrigin = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF], { env });
+    assert.equal(inspOrigin.status, 0, inspOrigin.stderr);
+    assert.equal(inspOrigin.json.activeMode, 'external');
+    assert.equal(inspOrigin.json.state, 'up-to-date');
+    assert.equal(inspOrigin.json.external.repoId, originRepoId);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--external'], { env }).status, 0);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--external', '--quiet'], { env }).status, 0);
+
+    // 3. Single existing binding on non-origin remote (upstream): disambiguates cleanly in inspect-setup, gate-check, run-gates
+    fs.rmSync(originExtDir, { recursive: true, force: true });
+    writeJson(path.join(upstreamExtDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: upstreamRepoId, receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const inspUpstreamAuto = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF], { env });
+    assert.equal(inspUpstreamAuto.status, 0, inspUpstreamAuto.stderr);
+    assert.equal(inspUpstreamAuto.json.activeMode, 'external');
+    assert.equal(inspUpstreamAuto.json.state, 'up-to-date');
+    assert.equal(inspUpstreamAuto.json.external.repoId, upstreamRepoId);
+    const inspUpstreamExt = runCli(INSPECT_SETUP, ['--repo', repo, '--external', '--target-ref', V2_REF], { env });
+    assert.equal(inspUpstreamExt.status, 0, inspUpstreamExt.stderr);
+    assert.equal(inspUpstreamExt.json.state, 'up-to-date');
+    assert.equal(inspUpstreamExt.json.external.repoId, upstreamRepoId);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--external'], { env }).status, 0);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--external', '--quiet'], { env }).status, 0);
+
+    // 4. Multiple existing bindings (both origin and upstream): inspect-setup, gate-check, and run-gates ALL fail closed
+    writeJson(path.join(originExtDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: originRepoId, receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    for (const args of [['--repo', repo, '--target-ref', V2_REF], ['--repo', repo, '--external', '--target-ref', V2_REF]]) {
+      const inspMulti = runCli(INSPECT_SETUP, args, { env });
+      assert.equal(inspMulti.status, 1);
+      assert.equal(inspMulti.json.activeMode, 'external');
+      assert.equal(inspMulti.json.state, 'broken');
+      assert.ok(inspMulti.json.reasons.some(r => /ambiguous_remote/i.test(r)), inspMulti.json.reasons.join('; '));
+    }
+    const gcMulti = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env });
+    assert.equal(gcMulti.status, 1);
+    assert.match(gcMulti.json.error, /ambiguous_remote/i);
+    assert.match(gcMulti.json.error, /--remote.*--workspace/i);
+    const runMulti = runCli(RUN_GATES, ['--repo', repo, '--external', '--quiet'], { env });
+    assert.equal(runMulti.status, 1);
+    assert.match(runMulti.json.error, /ambiguous_remote/i);
+
+    // Explicit --remote <name> or --workspace <dir> resolves ambiguity cleanly
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', repo, '--external', '--remote', 'upstream', '--target-ref', V2_REF], { env }).status, 0);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--external', '--remote', 'upstream'], { env }).status, 0);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--external', '--remote', 'upstream', '--quiet'], { env }).status, 0);
+    assert.equal(runCli(INSPECT_SETUP, ['--repo', repo, '--workspace', upstreamExtDir, '--target-ref', V2_REF], { env }).status, 0);
+    assert.equal(runCli(GATE_CHECK, ['--repo', repo, '--workspace', upstreamExtDir], { env }).status, 0);
+    assert.equal(runCli(RUN_GATES, ['--repo', repo, '--workspace', upstreamExtDir, '--quiet'], { env }).status, 0);
+
+    // Explicit --remote origin + upstream workspace still enforces strict repoId_mismatch
+    const mismatchWs = runCli(GATE_CHECK, ['--repo', repo, '--workspace', upstreamExtDir, '--remote', 'origin'], { env });
+    assert.equal(mismatchWs.status, 1);
+    assert.match(mismatchWs.json.error ?? mismatchWs.json.config_error, /repoId_mismatch/);
+
+    // Unrelated repoId in --workspace still fails repoId_mismatch even without --remote
+    const unrelatedWs = path.join(root, 'unrelated-ws');
+    writeJson(path.join(unrelatedWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/other-org/unrelated', receiptPath: null, gates: [],
+    });
+    const unrelatedRes = runCli(GATE_CHECK, ['--repo', repo, '--workspace', unrelatedWs], { env });
+    assert.equal(unrelatedRes.status, 1);
+    assert.match(unrelatedRes.json.config_error, /repoId_mismatch/);
+
+    // 5. Multi-remote EACCES on TRUST_GATES_HOME reports blocked (not uninitialized) in inspect-setup and EACCES (not ambiguous_remote) in execution
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const lockedHome = path.join(root, 'locked-tg-home');
+      fs.mkdirSync(path.join(lockedHome, 'projects'), { recursive: true });
+      fs.chmodSync(lockedHome, 0o000);
+      try {
+        const lockedEnv = { TRUST_GATES_HOME: lockedHome, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' };
+        for (const args of [['--repo', repo, '--target-ref', V2_REF], ['--repo', repo, '--external', '--target-ref', V2_REF]]) {
+          const inspLocked = runCli(INSPECT_SETUP, args, { env: lockedEnv });
+          assert.equal(inspLocked.status, 1);
+          assert.equal(inspLocked.json.state, 'blocked');
+        }
+        const gcLocked = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env: lockedEnv });
+        assert.equal(gcLocked.status, 1);
+        assert.match(gcLocked.json.error, /EACCES|permission denied/i);
+        assert.doesNotMatch(gcLocked.json.error, /ambiguous_remote/i);
+        const runLocked = runCli(RUN_GATES, ['--repo', repo, '--external', '--quiet'], { env: lockedEnv });
+        assert.equal(runLocked.status, 1);
+        assert.match(runLocked.json.error, /EACCES|permission denied/i);
+        assert.doesNotMatch(runLocked.json.error, /ambiguous_remote/i);
+      } finally {
+        fs.chmodSync(lockedHome, 0o755);
+      }
+    }
+
+    // 6. Multi-remote symlinked / non-directory candidate workspace dir fails closed (never dereferenced into blocked, never silently ignored)
+    const anomHome = path.join(root, 'anom-tg-home');
+    const anomEnv = { TRUST_GATES_HOME: anomHome, TRUST_GATES_ALLOW_VOLATILE_EXTERNAL: '1' };
+    const anomOriginDir = path.join(anomHome, 'projects', deriveRepoKey(originRepoId));
+    const anomUpstreamDir = path.join(anomHome, 'projects', deriveRepoKey(upstreamRepoId));
+    fs.mkdirSync(path.join(anomHome, 'projects'), { recursive: true });
+
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      // 6a. Non-origin candidate is a symlink to a mode 0000 directory -> state: 'broken' (NOT 'blocked'), gate-check rejects symlink
+      const lockedTarget = path.join(root, 'locked-sym-target');
+      fs.mkdirSync(lockedTarget, { recursive: true });
+      fs.chmodSync(lockedTarget, 0o000);
+      fs.symlinkSync(lockedTarget, anomUpstreamDir);
+      try {
+        for (const args of [['--repo', repo, '--target-ref', V2_REF], ['--repo', repo, '--external', '--target-ref', V2_REF]]) {
+          const inspSymLocked = runCli(INSPECT_SETUP, args, { env: anomEnv });
+          assert.equal(inspSymLocked.status, 1);
+          assert.equal(inspSymLocked.json.activeMode, 'external');
+          assert.equal(inspSymLocked.json.state, 'broken');
+          assert.ok(inspSymLocked.json.reasons.some(r => /symlink/i.test(r)), inspSymLocked.json.reasons.join('; '));
+        }
+        const gcSymLocked = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env: anomEnv });
+        assert.equal(gcSymLocked.status, 1);
+        assert.match(gcSymLocked.json.error, /symbolic link/i);
+        assert.doesNotMatch(gcSymLocked.json.error, /EACCES|ambiguous_remote/i);
+      } finally {
+        fs.unlinkSync(anomUpstreamDir);
+        fs.chmodSync(lockedTarget, 0o755);
+      }
+
+      // 6b. Non-origin candidate is a dangling symlink -> not silently ignored; alongside origin binding -> ambiguous_remote
+      fs.symlinkSync(path.join(root, 'missing-sym-target'), anomUpstreamDir);
+      for (const args of [['--repo', repo, '--target-ref', V2_REF], ['--repo', repo, '--external', '--target-ref', V2_REF]]) {
+        const inspDangling = runCli(INSPECT_SETUP, args, { env: anomEnv });
+        assert.equal(inspDangling.status, 1);
+        assert.equal(inspDangling.json.activeMode, 'external');
+        assert.equal(inspDangling.json.state, 'broken');
+        assert.ok(inspDangling.json.reasons.some(r => /symlink/i.test(r)), inspDangling.json.reasons.join('; '));
+      }
+      const gcDangling = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env: anomEnv });
+      assert.equal(gcDangling.status, 1);
+      assert.match(gcDangling.json.error, /symbolic link/i);
+      writeJson(path.join(anomOriginDir, 'config.json'), {
+        version: 2, ref: V2_REF, repoId: originRepoId, receiptPath: null, gates: [],
+      });
+      const inspOriginPlusDangling = runCli(INSPECT_SETUP, ['--repo', repo, '--external', '--target-ref', V2_REF], { env: anomEnv });
+      assert.equal(inspOriginPlusDangling.status, 1);
+      assert.equal(inspOriginPlusDangling.json.state, 'broken');
+      assert.ok(inspOriginPlusDangling.json.reasons.some(r => /ambiguous_remote/i.test(r)), inspOriginPlusDangling.json.reasons.join('; '));
+      const gcOriginPlusDangling = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env: anomEnv });
+      assert.equal(gcOriginPlusDangling.status, 1);
+      assert.match(gcOriginPlusDangling.json.error, /ambiguous_remote/i);
+      fs.rmSync(anomOriginDir, { recursive: true, force: true });
+      fs.unlinkSync(anomUpstreamDir);
+    }
+
+    // 6c. Non-origin candidate is a regular file -> not silently ignored; alongside origin binding -> ambiguous_remote
+    fs.writeFileSync(anomUpstreamDir, 'not-a-directory\n', 'utf8');
+    for (const args of [['--repo', repo, '--target-ref', V2_REF], ['--repo', repo, '--external', '--target-ref', V2_REF]]) {
+      const inspFileCand = runCli(INSPECT_SETUP, args, { env: anomEnv });
+      assert.equal(inspFileCand.status, 1);
+      assert.equal(inspFileCand.json.activeMode, 'external');
+      assert.equal(inspFileCand.json.state, 'broken');
+      assert.ok(inspFileCand.json.reasons.some(r => /must be a directory/i.test(r)), inspFileCand.json.reasons.join('; '));
+    }
+    const gcFileCand = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env: anomEnv });
+    assert.equal(gcFileCand.status, 1);
+    assert.match(gcFileCand.json.error, /must be a directory/i);
+    writeJson(path.join(anomOriginDir, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: originRepoId, receiptPath: null, gates: [],
+    });
+    const inspOriginPlusFile = runCli(INSPECT_SETUP, ['--repo', repo, '--external', '--target-ref', V2_REF], { env: anomEnv });
+    assert.equal(inspOriginPlusFile.status, 1);
+    assert.equal(inspOriginPlusFile.json.state, 'broken');
+    assert.ok(inspOriginPlusFile.json.reasons.some(r => /ambiguous_remote/i.test(r)), inspOriginPlusFile.json.reasons.join('; '));
+    const gcOriginPlusFile = runCli(GATE_CHECK, ['--repo', repo, '--external'], { env: anomEnv });
+    assert.equal(gcOriginPlusFile.status, 1);
+    assert.match(gcOriginPlusFile.json.error, /ambiguous_remote/i);
+    fs.rmSync(anomHome, { recursive: true, force: true });
+
+    // Healthy in-repo setup still takes precedence cleanly with externalBindingDormant: true
+    writeJson(path.join(repo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null, gates: [],
+    });
+    fs.writeFileSync(path.join(repo, '.trust-gates/.gitignore'), V2_GI, 'utf8');
+    const inRepoWins = runCli(INSPECT_SETUP, ['--repo', repo, '--target-ref', V2_REF], { env });
+    assert.equal(inRepoWins.status, 0, inRepoWins.stderr);
+    assert.equal(inRepoWins.json.activeMode, 'in-repo');
+    assert.equal(inRepoWins.json.state, 'up-to-date');
+    assert.equal(inRepoWins.json.externalBindingDormant, true);
+  });
+
+  it('enforces strict historical blob reads, malformed historical config handling, and fail-closed evaluateMonotonicRatchet API (TG-2.4)', () => {
+    const root = makeTempDir('tg-strict-hist-');
+
+    // 1. Strict historical blob read failure in checkRatchetFile (git show failure fails closed instead of silently skipping)
+    const blobRepo = initRepo(path.join(root, 'corrupt-blob-repo'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': JSON.stringify({
+        version: 2, ref: V2_REF, receiptPath: null,
+        gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+      }, null, 2),
+      'tests/sample.test.mjs': 'assert(1 === 1);\nassert(2 === 2);\n',
+    });
+    // Reduce assertions in the working tree so checkRatchetFile must read the historical blob via showGitFileStrict
+    fs.writeFileSync(path.join(blobRepo, 'tests/sample.test.mjs'), 'assert(1 === 1);\n', 'utf8');
+    if (process.platform !== 'win32') {
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      const fakeBin = path.join(root, 'fake-git-bin');
+      fs.mkdirSync(fakeBin, { recursive: true });
+      const shimPath = path.join(fakeBin, 'git');
+      fs.writeFileSync(
+        shimPath,
+        `#!/bin/sh\nif [ "$1" = "show" ] && case "$2" in *:tests/sample.test.mjs) true;; *) false;; esac; then\n  echo "fatal: simulated git show blob failure" >&2\n  exit 128\nfi\nexec "${realGit}" "$@"\n`,
+        'utf8'
+      );
+      fs.chmodSync(shimPath, 0o755);
+      const shimEnv = { PATH: `${fakeBin}:${process.env.PATH}` };
+      const showFailGc = runCli(GATE_CHECK, ['--repo', blobRepo], { env: shimEnv });
+      assert.equal(showFailGc.status, 1);
+      assert.match(showFailGc.json.error, /git show .* failed/i);
+      assert.match(showFailGc.json.error, /simulated git show blob failure/i);
+      const showFailRun = runCli(RUN_GATES, ['--repo', blobRepo, '--quiet'], { env: shimEnv });
+      assert.equal(showFailRun.status, 1);
+      assert.equal(showFailRun.json.overall_status, 'failed');
+      assert.match(showFailRun.json.error, /git show .* failed/i);
+    }
+    const blobSha = git(blobRepo, ['rev-parse', 'HEAD:tests/sample.test.mjs']);
+    const looseBlobPath = path.join(blobRepo, '.git', 'objects', blobSha.slice(0, 2), blobSha.slice(2));
+    assert.equal(fs.existsSync(looseBlobPath), true, 'expected loose blob object for freshly committed test file');
+    fs.chmodSync(looseBlobPath, 0o644);
+    fs.writeFileSync(looseBlobPath, 'corrupted-zlib-payload', 'utf8');
+    const corruptBlobGc = runCli(GATE_CHECK, ['--repo', blobRepo]);
+    assert.equal(corruptBlobGc.status, 1);
+    assert.match(corruptBlobGc.json.error, /git .* failed/i);
+
+    // 2. Malformed historical config is distinguished from absent: catches deletion/bypass/unapproved edits while preserving repairs & untouched legacy configs
+    const malRepo = initRepo(path.join(root, 'malformed-hist-repo'), {
+      '.trust-gates/.gitignore': V2_GI,
+      '.trust-gates/config.json': '{bad json',
+    });
+    // 2a. Untouched malformed config stays config_error (exit 1), NOT gate_weakening (exit 2)
+    const untouchedMal = runCli(GATE_CHECK, ['--repo', malRepo]);
+    assert.equal(untouchedMal.status, 1);
+    assert.equal(untouchedMal.json.gate_weakening.detected, false);
+    assert.ok(untouchedMal.json.config_error);
+
+    // 2b. Deleting malformed historical config triggers exit 2 gate_weakening
+    fs.rmSync(path.join(malRepo, '.trust-gates/config.json'));
+    const deletedMal = runCli(GATE_CHECK, ['--repo', malRepo]);
+    assert.equal(deletedMal.status, 2);
+    assert.equal(deletedMal.json.gate_weakening.detected, true);
+    assert.ok(deletedMal.json.gate_weakening.violations.some(v => /Deleted/.test(v)));
+    git(malRepo, ['checkout', '--', '.trust-gates/config.json']);
+
+    // 2c. Explicit --config alternate.json cannot silently bypass malformed committed baseline
+    const altValid = writeJson(path.join(root, 'alt-valid.json'), {
+      version: 2, ref: V2_REF, receiptPath: null,
+      gates: [{ id: 'L0:ok', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const bypassMal = runCli(GATE_CHECK, ['--repo', malRepo, '--config', altValid]);
+    assert.equal(bypassMal.status, 2);
+    assert.equal(bypassMal.json.gate_weakening.detected, true);
+    assert.ok(bypassMal.json.gate_weakening.violations.some(v => /malformed historical config/i.test(v)));
+
+    // 2d. Valid repair fails closed without --human-approved (exit 2) and succeeds with --human-approved (exit 0)
+    writeJson(path.join(malRepo, '.trust-gates/config.json'), {
+      version: 2, ref: V2_REF, receiptPath: null,
+      gates: [{ id: 'L0:repaired', command: 'node -e "process.exit(0)"', budgetMs: 5000 }],
+    });
+    const repairUnapprovedGc = runCli(GATE_CHECK, ['--repo', malRepo]);
+    assert.equal(repairUnapprovedGc.status, 2);
+    assert.equal(repairUnapprovedGc.json.gate_weakening.detected, true);
+    assert.ok(repairUnapprovedGc.json.gate_weakening.violations.some(v => /malformed historical config/i.test(v)));
+    const repairUnapprovedRun = runCli(RUN_GATES, ['--repo', malRepo, '--quiet']);
+    assert.equal(repairUnapprovedRun.status, 2);
+    const repairApprovedGc = runCli(GATE_CHECK, ['--repo', malRepo, '--human-approved']);
+    assert.equal(repairApprovedGc.status, 0, repairApprovedGc.stderr);
+    assert.equal(repairApprovedGc.json.gate_weakening.human_approved, true);
+    const repairApprovedRun = runCli(RUN_GATES, ['--repo', malRepo, '--human-approved', '--quiet']);
+    assert.equal(repairApprovedRun.status, 0, repairApprovedRun.stderr);
+    assert.equal(repairApprovedRun.json.overall_status, 'passed');
+
+    // 2e. External mode preserves untouched malformed legacy config in target repo while catching modifications to it
+    const legMalTarget = initRepo(path.join(root, 'leg-mal-ext-target'), {
+      'trust-gates.json': '{legacy bad json',
+    });
+    git(legMalTarget, ['remote', 'add', 'origin', 'https://github.com/example-org/leg-mal-ext.git']);
+    const legMalWs = path.join(root, 'leg-mal-ws');
+    writeJson(path.join(legMalWs, 'config.json'), {
+      version: 2, ref: V2_REF, repoId: 'github.com/example-org/leg-mal-ext', receiptPath: null, gates: [],
+    });
+    const untouchedExtMal = runCli(GATE_CHECK, ['--repo', legMalTarget, '--workspace', legMalWs]);
+    assert.equal(untouchedExtMal.status, 0, untouchedExtMal.stderr);
+    fs.writeFileSync(path.join(legMalTarget, 'trust-gates.json'), JSON.stringify({ version: 1, gates: [] }), 'utf8');
+    const touchedExtMal = runCli(GATE_CHECK, ['--repo', legMalTarget, '--workspace', legMalWs]);
+    assert.equal(touchedExtMal.status, 2);
+    assert.equal(touchedExtMal.json.gate_weakening.detected, true);
+    assert.ok(touchedExtMal.json.gate_weakening.violations.some(v => /malformed historical config/i.test(v)));
+
+    // 3. Exported evaluateMonotonicRatchet() throws explicit errors on invalid repo/base while CLI JSON envelopes remain intact
+    const plainNonGit = path.join(root, 'not-a-git-repo');
+    fs.mkdirSync(plainNonGit, { recursive: true });
+    assert.throws(() => evaluateMonotonicRatchet(plainNonGit), /Not a Git work-tree/i);
+    assert.throws(() => evaluateMonotonicRatchet(malRepo, 'nonexistent-ref-xyz'), /Invalid base ref/i);
+    assert.throws(
+      () => evaluateMonotonicRatchet(malRepo, undefined, undefined, { mode: 'branch' }),
+      /Branch mode requires explicit --base/i
+    );
+
+    const cliBadBaseGc = runCli(GATE_CHECK, ['--repo', malRepo, '--base', 'nonexistent-ref-xyz']);
+    assert.equal(cliBadBaseGc.status, 1);
+    assert.equal(cliBadBaseGc.json.schema, 'trust-gates/diff-check/v2');
+    assert.match(cliBadBaseGc.json.error, /Invalid base ref/);
+    const cliBadBaseRun = runCli(RUN_GATES, ['--repo', malRepo, '--base', 'nonexistent-ref-xyz', '--quiet']);
+    assert.equal(cliBadBaseRun.status, 1);
+    assert.equal(cliBadBaseRun.json.schema, 'trust-gates/receipt/v2');
+    assert.equal(cliBadBaseRun.json.overall_status, 'failed');
+    assert.match(cliBadBaseRun.json.error, /Invalid base ref/);
   });
 });
