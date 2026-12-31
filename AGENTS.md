@@ -6,6 +6,10 @@ This repository is the canonical home of the **`trust-gates`** Agent Skill and i
 
 This repository follows [OFIDD](https://github.com/CNJ-Devs/ofidd). When writing changes, updating docs, comments, or code anchors, managing Issues, preparing PR evidence, or checking for drift, load and follow the `ofidd` skill as the sole authoritative rule source. If it is not installed locally, install it (e.g., `npx skills add CNJ-Devs/ofidd`) or read the canonical specification under `skills/ofidd/` at the link above.
 
+## White-Box Alignment & Review (`truth-lines`)
+
+This repository enables [Truth Lines](https://github.com/CNJ-Devs/truth-lines) as its companion white-box alignment and independent review skill ([`.ofidd/config.json`](.ofidd/config.json)). Use `truth-lines` for proportionate pre-code design/logic alignment and post-green independent white-box code/config/doc review (install via `npx skills add CNJ-Devs/truth-lines` if not installed locally).
+
 ## Repository Invariants
 
 1. **Portable Zero-Copy Skill Package**: `skills/trust-gates/` is the self-contained skill package (zero third-party runtime dependencies, never depending on this repository's `.ofidd/` governance files). Runner scripts stay in `skills/trust-gates/scripts/` rather than being copied into adopting repositories' `scripts/`.
