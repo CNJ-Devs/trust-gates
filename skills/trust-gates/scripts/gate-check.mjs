@@ -830,6 +830,29 @@ export function resolveActiveInRepoConfig(realRepoDir, repoPrefix, mode, explici
   return { configPath: V2_CONFIG_REL, layout: 'none', hasV2: false, hasLegacy: false };
 }
 
+export function hasExternalWorkspaceBinding(extPaths) {
+  let dirSt;
+  try {
+    dirSt = fs.lstatSync(extPaths.externalDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return false;
+    throw err;
+  }
+  if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return true;
+  const candidates = [
+    extPaths.configPath,
+    extPaths.legacyConfigPath,
+    extPaths.baselinePath,
+    extPaths.legacyBaselinePath,
+    deriveLocalConfigPath(extPaths.configPath),
+    deriveLocalConfigPath(extPaths.legacyConfigPath),
+  ];
+  for (const p of candidates) {
+    if (existsLstatStrict(p)) return true;
+  }
+  return false;
+}
+
 export function resolveExternalContext({
   realRepoDir, workspaceDir = undefined, external = false, externalDir = undefined,
   configPath = undefined, baseConfigPath = undefined, env = process.env, preferredRemote = null,
@@ -845,23 +868,55 @@ export function resolveExternalContext({
       externalMode: false, absWorkspace: null, ephemeralRoot: null, runtimeDir: null,
       absConfig: null, absBaseConfig: null,
       baselinePath: null, extraBaselinePaths: [], hadBaseline: false, layout: 'none',
-      displayConfig: configPath ?? DEFAULT_CONFIG_PATH, identity: null,
+      displayConfig: configPath ?? DEFAULT_CONFIG_PATH, identity: null, expectedRepoId: null,
     };
   }
   const forbiddenRoots = collectRepoForbiddenRoots(realRepoDir, env);
   let identity = null;
+  let expectedRepoId = null;
   let absWorkspace = null;
   let ephemeralRoot = null;
   let runtimeDir = null;
   if (useExternal) {
     identity = detectRepoIdentity(realRepoDir, null, { preferredRemote, env });
-    const extPaths = resolveExternalPaths({
-      repoId: identity.repoId,
-      worktreePath: identity.worktreePath,
-      isLinkedWorktree: identity.isLinkedWorktree,
-      externalDir: hasExplicitWs ? normalizeCliPath(rawWs, '--workspace', { allowTrailingSlash: true }) : undefined,
-      env,
-    });
+    let extPaths;
+    if (!hasExplicitWs && !preferredRemote && identity.remoteAmbiguous) {
+      const matched = [];
+      for (const candRepoId of identity.candidateRepoIds) {
+        const candPaths = resolveExternalPaths({
+          repoId: candRepoId,
+          worktreePath: identity.worktreePath,
+          isLinkedWorktree: identity.isLinkedWorktree,
+          env,
+        });
+        if (hasExternalWorkspaceBinding(candPaths)) {
+          matched.push({ repoId: candRepoId, extPaths: candPaths });
+        }
+      }
+      if (matched.length === 1) {
+        identity = { ...identity, repoId: matched[0].repoId };
+        extPaths = matched[0].extPaths;
+      } else if (matched.length > 1) {
+        throw new Error(
+          `ambiguous_remote: multiple existing external workspace bindings found (${matched.map(m => m.repoId).join(', ')}); pass --remote <name> or --workspace <dir>`
+        );
+      } else {
+        throw new Error(
+          `ambiguous_remote: multiple distinct Git remotes detected (${identity.candidateRepoIds.join(', ')}) with no existing external workspace binding; pass --remote <name> or --workspace <dir>`
+        );
+      }
+    } else {
+      extPaths = resolveExternalPaths({
+        repoId: identity.repoId,
+        worktreePath: identity.worktreePath,
+        isLinkedWorktree: identity.isLinkedWorktree,
+        externalDir: hasExplicitWs ? normalizeCliPath(rawWs, '--workspace', { allowTrailingSlash: true }) : undefined,
+        env,
+      });
+    }
+    expectedRepoId = (hasExplicitWs && !preferredRemote && identity.remoteAmbiguous)
+      ? identity.candidateRepoIds
+      : identity.repoId;
     absWorkspace = extPaths.externalDir;
     ephemeralRoot = extPaths.ephemeralRoot;
     runtimeDir = extPaths.runtimeDir;
@@ -938,7 +993,7 @@ export function resolveExternalContext({
   }
   return {
     externalMode: useExternal, absWorkspace, ephemeralRoot, runtimeDir, absConfig, absBaseConfig,
-    baselinePath, extraBaselinePaths, hadBaseline, layout, displayConfig, forbiddenRoots, identity,
+    baselinePath, extraBaselinePaths, hadBaseline, layout, displayConfig, forbiddenRoots, identity, expectedRepoId,
   };
 }
 
@@ -1141,7 +1196,7 @@ export function assertValidConfig(
     return cfg;
   }
 
-  // Version 2 (OFIDD-aligned .trust-gates/config.json or external <external-dir>/config.json)
+  // Version 2 (.trust-gates/config.json or external <external-dir>/config.json)
   if (cfg.$schema !== undefined) reqCfg(isSafeSchemaUri(cfg.$schema), 'Config $schema must be a non-empty URI string');
   if (rejectUnsupportedKeys) {
     reqCfg(isImmutableRef(cfg.ref),
@@ -1149,8 +1204,11 @@ export function assertValidConfig(
     if (externalMode) {
       reqCfg(typeof cfg.repoId === 'string' && normalizeRepoId(cfg.repoId) === cfg.repoId,
         'External v2 config requires a canonical repoId');
-      if (expectedRepoId && cfg.repoId !== expectedRepoId) {
-        throw new Error(`repoId_mismatch: config repoId "${cfg.repoId}" does not match repository "${expectedRepoId}"`);
+      if (expectedRepoId) {
+        const allowedRepoIds = Array.isArray(expectedRepoId) ? expectedRepoId : [expectedRepoId];
+        if (!allowedRepoIds.includes(cfg.repoId)) {
+          throw new Error(`repoId_mismatch: config repoId "${cfg.repoId}" does not match repository "${allowedRepoIds.join('" or "')}"`);
+        }
       }
     }
     if (cfg.rulesFile !== undefined) {
@@ -1643,8 +1701,8 @@ function checkRatchetFile(repoDir, prefix, baseCommit, mode, oldPath, newPath, i
   const target = readTargetFile(repoDir, prefix, mode, newPath);
   if (target.symlink) return violations.push(`Protected test/gate file replaced with symlink: ${newPath}`);
   if (target.nonRegular) return violations.push(`Protected test/gate file replaced with non-regular file: ${newPath}`);
-  const oldContent = showGitFile(repoDir, prefix, baseCommit, oldPath);
-  if (oldContent === null || !target.exists || target.content === null) return;
+  const oldContent = showGitFileStrict(repoDir, prefix, baseCommit, oldPath);
+  if (!target.exists || target.content === null) return;
 
   const label = oldPath === newPath ? newPath : `${oldPath} -> ${newPath}`;
   const delta = re => [countMatches(oldContent, re), countMatches(target.content, re)];
@@ -1711,7 +1769,7 @@ function evaluateRatchetInternal(
   }
   const { realRepoDir, repoPrefix, mode, baseCommit, baseRef } = validation;
   const externalMode = Boolean(extCtx?.externalMode);
-  const expectedRepoId = extCtx?.identity?.repoId ?? null;
+  const expectedRepoId = extCtx?.expectedRepoId ?? extCtx?.identity?.repoId ?? null;
   const activeCfgPath = configPath ?? DEFAULT_CONFIG_PATH;
   const loc = externalMode
     ? { absConfig: extCtx.absConfig, repoRelConfig: null, displayPath: extCtx.displayConfig }
@@ -1772,7 +1830,13 @@ function evaluateRatchetInternal(
           else if (!isUntouchedSamePath()) violations.push(`Corrupted ${displayPath}: ${err.message}`);
         }
       }
-      if (currCfg) diffConfigRatchet(baseCfg, currCfg, displayPath, violations);
+      if (baseMeta?.malformedError) {
+        if (!isUntouchedSamePath()) {
+          violations.push(`Cannot verify monotonic ratchet against malformed historical config ${baseLabel}: ${baseMeta.malformedError}`);
+        }
+      } else if (currCfg) {
+        diffConfigRatchet(baseCfg, currCfg, displayPath, violations);
+      }
     }
   };
 
@@ -1782,15 +1846,33 @@ function evaluateRatchetInternal(
     const baseCandidates = [...new Set([(!externalMode ? repoRelConfig : null), V2_CONFIG_REL, LEGACY_CONFIG_REL].filter(Boolean))];
     for (const candRel of baseCandidates) {
       const entry = inspectGitTreeEntry(realRepoDir, baseCommit, candRel);
-      if (entry.kind !== 'file') continue;
+      if (entry.kind === 'missing') continue;
+      if (entry.kind !== 'file') {
+        gitBaselines.push({
+          cfg: null,
+          malformedError: `historical ${candRel} in ${baseRef} is a non-regular Git entry (${entry.kind})`,
+          rawBuf: null,
+          rel: candRel,
+          label: `${baseRef} (${candRel})`,
+        });
+        continue;
+      }
       // Strict read: after ls-tree confirms a committed blob, git show failure must fail closed rather than dropping the baseline.
       // Use permissive UTF-8 + BOM stripping for historical baselines so legacy v1 baselines accepted by origin/main are never dropped.
       const baseRawBuf = execGit(realRepoDir, ['show', `${baseCommit}:${toGitRootPath(repoPrefix, candRel)}`], true, 'buffer');
       try {
         const baseText = baseRawBuf.toString('utf8').replace(/^\uFEFF/, '');
         const parsed = assertValidConfig(JSON.parse(baseText), { rejectUnsupportedKeys: false });
-        gitBaselines.push({ cfg: parsed, rawBuf: baseRawBuf, rel: candRel, label: `${baseRef} (${candRel})` });
-      } catch {}
+        gitBaselines.push({ cfg: parsed, malformedError: null, rawBuf: baseRawBuf, rel: candRel, label: `${baseRef} (${candRel})` });
+      } catch (err) {
+        gitBaselines.push({
+          cfg: null,
+          malformedError: err instanceof Error ? err.message : String(err),
+          rawBuf: baseRawBuf,
+          rel: candRel,
+          label: `${baseRef} (${candRel})`,
+        });
+      }
     }
   }
 
@@ -1815,8 +1897,12 @@ function evaluateRatchetInternal(
       else if (!curTarget.exists) violations.push(`Deleted ${curRel} that existed in ${b.label}.`);
       else {
         const curRawBytes = curRel === b.rel ? readTargetRawBytes(realRepoDir, repoPrefix, mode, curRel) : null;
-        if (curRawBytes && curRawBytes.equals(b.rawBuf)) {
+        if (curRawBytes && b.rawBuf && curRawBytes.equals(b.rawBuf)) {
           // Unchanged byte-identical historical file (e.g. legacy v1 whitespace receiptPath) is not a weakening.
+          continue;
+        }
+        if (b.malformedError) {
+          violations.push(`Cannot verify monotonic ratchet against malformed historical config ${b.label}: ${b.malformedError}`);
           continue;
         }
         const canonExpectedVersion = curRel === V2_CONFIG_REL ? 2 : (curRel === LEGACY_CONFIG_REL ? 1 : null);
@@ -1897,7 +1983,12 @@ export function evaluateMonotonicRatchet(
 ) {
   const validation = validateRepoAndBase(repoDir, baseRef, { mode, env });
   if (!validation.ok) {
-    return { detected: false, human_approval_required: false, human_approved: false, violations: [] };
+    const err = new Error(validation.error);
+    if (validation.sandboxBlocked) {
+      err.sandboxBlocked = true;
+      err.code = 'EACCES';
+    }
+    throw err;
   }
   const extCtx = resolveExternalContext({
     realRepoDir: validation.realRepoDir, workspaceDir, external, externalDir, configPath, baseConfigPath, env, preferredRemote,
@@ -2032,7 +2123,7 @@ export function evaluateRepoGate({
       ? null
       : resolveActiveInRepoConfig(realRepoDir, repoPrefix, mode, configPath);
     const activeConfigPath = extCtx.externalMode ? configPath : inRepoRes.configPath;
-    const expectedRepoId = extCtx.identity?.repoId ?? null;
+    const expectedRepoId = extCtx.expectedRepoId ?? extCtx.identity?.repoId ?? null;
 
     let [cfg, cfgError, cfgForRatchet] = [null, undefined, null];
     const displayConfig = extCtx.externalMode ? extCtx.displayConfig : resolveConfigLocation(realRepoDir, activeConfigPath).displayPath;
