@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "description": "Shared canonical repoId & repoKey conformance vectors across CNJ-Devs/{ofidd,trust-gates,truth-lines}.",
+  "valid": [
+    {
+      "input": "https://github.com/CNJ-Devs/ofidd.git",
+      "expected": "github.com/cnj-devs/ofidd",
+      "expectedRepoKey": "github-com-cnj-devs-ofidd-76e6524422e4"
+    },
+    {
+      "input": "https://github.com/CNJ-Devs/ofidd/",
+      "expected": "github.com/cnj-devs/ofidd",
+      "expectedRepoKey": "github-com-cnj-devs-ofidd-76e6524422e4"
+    },
+    {
+      "input": "https://user:token@GitHub.COM:443/CNJ-Devs/ofidd.git",
+      "expected": "github.com/cnj-devs/ofidd",
+      "expectedRepoKey": "github-com-cnj-devs-ofidd-76e6524422e4"
+    },
+    {
+      "input": "http://git.example.com:80/org/app.git",
+      "expected": "git.example.com/org/app",
+      "expectedRepoKey": "git-example-com-org-app-ffca684f9e75"
+    },
+    {
+      "input": "ssh://git@github.com:22/CNJ-Devs/ofidd.git",
+      "expected": "github.com/cnj-devs/ofidd",
+      "expectedRepoKey": "github-com-cnj-devs-ofidd-76e6524422e4"
+    },
+    {
+      "input": "git://github.com:9418/CNJ-Devs/ofidd.git",
+      "expected": "github.com/cnj-devs/ofidd",
+      "expectedRepoKey": "github-com-cnj-devs-ofidd-76e6524422e4"
+    },
+    {
+      "input": "git@github.com:CNJ-Devs/ofidd.git",
+      "expected": "github.com/cnj-devs/ofidd",
+      "expectedRepoKey": "github-com-cnj-devs-ofidd-76e6524422e4"
+    },
+    {
+      "input": "ssh://git@git.company.internal:2222/group/sub/repo.git",
+      "expected": "git.company.internal:2222/group/sub/repo",
+      "expectedRepoKey": "git-company-internal-2222-group-sub-repo-2873c230a35b"
+    },
+    {
+      "input": "https://gitlab.example.com:8443/Org/Sub-Group/My.Repo_1+x.git",
+      "expected": "gitlab.example.com:8443/org/sub-group/my.repo_1+x",
+      "expectedRepoKey": "gitlab-example-com-8443-org-sub-group-my-07c37c41ef66"
+    },
+    {
+      "input": "git.company:2222/team/repo",
+      "expected": "git.company:2222/team/repo",
+      "expectedRepoKey": "git-company-2222-team-repo-5a03ede6e5db"
+    },
+    {
+      "input": "github.com/cnj-devs/ofidd",
+      "expected": "github.com/cnj-devs/ofidd",
+      "expectedRepoKey": "github-com-cnj-devs-ofidd-76e6524422e4"
+    },
+    {
+      "input": "gitlab.example.com/a/b/c/repo",
+      "expected": "gitlab.example.com/a/b/c/repo",
+      "expectedRepoKey": "gitlab-example-com-a-b-c-repo-3403cb00d7e5"
+    },
+    {
+      "input": "local:/Users/dev/my-repo",
+      "expected": "local:/Users/dev/my-repo",
+      "expectedRepoKey": "my-repo-9c27dc152b14"
+    },
+    {
+      "input": "local:C:/repos/my-app",
+      "expected": "local:C:/repos/my-app",
+      "expectedRepoKey": "my-app-1364d63e5083"
+    },
+    {
+      "input": "file:///Users/dev/my-repo",
+      "expected": "local:/Users/dev/my-repo",
+      "expectedRepoKey": "my-repo-9c27dc152b14"
+    },
+    {
+      "input": "file://localhost/Users/dev/my-repo/",
+      "expected": "local:/Users/dev/my-repo",
+      "expectedRepoKey": "my-repo-9c27dc152b14"
+    },
+    {
+      "input": "file:///C:/repos/my-app/",
+      "expected": "local:C:/repos/my-app",
+      "expectedRepoKey": "my-app-1364d63e5083"
+    }
+  ],
+  "invalid": [
+    "",
+    "   ",
+    "https://github.com/CNJ-Devs/ofidd.git\n",
+    "https://github.com/CNJ-Devs/ofidd.git.git",
+    "https://github.com/CNJ-Devs/../ofidd.git",
+    "https://github.com/CNJ-Devs/%2e%2e/ofidd.git",
+    "https://github.com/CNJ-Devs/a%5cb.git",
+    "https://github.com/onlyone.git",
+    "git.company:2222/team",
+    "github.com/onlyone",
+    "owner/repo",
+    "/Users/dev/my-repo",
+    "C:\\repos\\app",
+    "C:/repos/app",
+    "C:org/repo",
+    "a:80/org/repo",
+    "a:org/repo",
+    "local/org/repo",
+    "local:2222/org/repo",
+    "https://local/org/repo.git",
+    "ssh://local:2222/org/repo.git",
+    "git@local:org/repo.git",
+    "local:/",
+    "local:relative/path",
+    "local:/Users/dev/my-repo/",
+    "local:/Users/dev/../my-repo",
+    "local:/Users/dev//my-repo",
+    "file://otherhost/Users/dev/my-repo"
+  ]
+}
